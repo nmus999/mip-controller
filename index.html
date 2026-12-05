@@ -274,6 +274,11 @@
   </footer>
 
 <script>
+window.onerror=function(m,src,line){try{var el=document.getElementById("debugLog");var t="EARLY JS error: "+m+" (line "+line+")";if(el){el.textContent=t+"\n"+el.textContent}else{window.__earlyErr=t}}catch(e){}};
+</script>
+<script>
+(function(){
+
 "use strict";
 
 // BLE UUIDs from WowWeeLabs/MiP-BLE-Protocol README:
@@ -289,7 +294,7 @@ const UUID = {
   recvService: "0000ffe0" + BT_BASE,
   recvChar: "0000ffe4" + BT_BASE
 };
-const APP_VERSION = "v2";
+const APP_VERSION = "v3";
 function dbg(msg) {
   try {
     const el = document.getElementById("debugLog");
@@ -889,6 +894,7 @@ function safeInit() {
   try {
     initUi();
     const v = document.getElementById("verOut"); if (v) v.textContent = APP_VERSION;
+    if (window.__earlyErr) dbg(window.__earlyErr);
     dbg("Page ready " + APP_VERSION + ". Bluetooth API: " + (navigator.bluetooth ? "yes" : "NO"));
   } catch (err) {
     dbg("Startup error: " + (err && err.message ? err.message : err));
@@ -898,6 +904,8 @@ if (typeof document !== "undefined") {
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", safeInit);
   else safeInit();
 }
+
+})();
 </script>
 </body>
 </html>

@@ -174,6 +174,8 @@
     </div>
   </section>
 
+  <section class="card"><div class="row" style="justify-content:space-between"><strong>Debug log</strong><span id="verOut" style="opacity:.6"></span></div><pre id="debugLog" style="white-space:pre-wrap;font-size:12px;max-height:160px;overflow:auto;margin:6px 0 0"></pre></section>
+
   <div class="layout">
     <section class="card">
       <div class="stick-wrap">
@@ -279,13 +281,25 @@
 // Receive service 0xFFE0 / notify characteristic 0xFFE4
 // Those services are NOT advertised. The robot broadcasts 0xFFF0 / 0xFFB0
 // (documented as ignorable for communication) and a name like WowWee-MiP-#####.
+const BT_BASE = "-0000-1000-8000-00805f9b34fb";
 const UUID = {
-  advertised: 0xfff0,
-  sendService: 0xffe5,
-  sendChar: 0xffe9,
-  recvService: 0xffe0,
-  recvChar: 0xffe4
+  advertised: "0000fff0" + BT_BASE,
+  sendService: "0000ffe5" + BT_BASE,
+  sendChar: "0000ffe9" + BT_BASE,
+  recvService: "0000ffe0" + BT_BASE,
+  recvChar: "0000ffe4" + BT_BASE
 };
+const APP_VERSION = "v2";
+function dbg(msg) {
+  try {
+    const el = document.getElementById("debugLog");
+    const line = new Date().toLocaleTimeString() + "  " + msg;
+    if (el) { el.textContent = line + "\n" + el.textContent; }
+    console.log(line);
+  } catch (_) {}
+}
+window.addEventListener("error", (e) => dbg("JS error: " + (e.message || e) + (e.lineno ? " (line " + e.lineno + ")" : "")));
+window.addEventListener("unhandledrejection", (e) => dbg("Promise error: " + (e.reason && e.reason.message ? e.reason.message : e.reason)));
 
 // Opcodes from WowWeeLabs/MiP-BLE-Protocol/MiP-Protocol.md only.
 const CMD = {
@@ -713,6 +727,7 @@ function initUi() {
   });
 
   async function connect(acceptAll) {
+    dbg("Connect tapped (" + (acceptAll ? "all devices" : "filtered") + ")");
     if (!navigator.bluetooth) {
       setStatus("Web Bluetooth unavailable. Use Chrome or Bluefy.", "err");
       return;
@@ -734,8 +749,11 @@ function initUi() {
         };
     let device;
     try {
+      dbg("Calling requestDevice…");
       device = await navigator.bluetooth.requestDevice(options);
+      dbg("Picked: " + (device && device.name));
     } catch (err) {
+      dbg("requestDevice error: " + (err && err.name) + " " + (err && err.message));
       if (err && err.name === "NotFoundError") {
         setStatus("No matching device. Try “Browse all devices”, then pick the MiP.", "warn");
       } else if (err && err.name === "SecurityError") {
@@ -752,6 +770,7 @@ function initUi() {
       setStatus("Connecting to " + (device.name || "MiP") + "…", "warn");
       device.addEventListener("gattserverdisconnected", onDisconnected);
       const server = await device.gatt.connect();
+      dbg("GATT connected");
       const sendService = await server.getPrimaryService(UUID.sendService);
       const writeChar = await sendService.getCharacteristic(UUID.sendChar);
       let notifyChar = null;
@@ -781,6 +800,7 @@ function initUi() {
         if (state.connected) send(CMD.GET_STATUS);
       }, 10000);
     } catch (err) {
+      dbg("Setup error: " + (err && err.name) + " " + (err && err.message));
       setStatus("Connected, but setup failed: " + (err && err.message ? err.message : err), "err");
     }
   }
@@ -865,9 +885,18 @@ function initUi() {
   }
 }
 
+function safeInit() {
+  try {
+    initUi();
+    const v = document.getElementById("verOut"); if (v) v.textContent = APP_VERSION;
+    dbg("Page ready " + APP_VERSION + ". Bluetooth API: " + (navigator.bluetooth ? "yes" : "NO"));
+  } catch (err) {
+    dbg("Startup error: " + (err && err.message ? err.message : err));
+  }
+}
 if (typeof document !== "undefined") {
-  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", initUi);
-  else initUi();
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", safeInit);
+  else safeInit();
 }
 </script>
 </body>

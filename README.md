@@ -1,0 +1,108 @@
+# CoderMIP Web Bluetooth Controller
+
+A single-page controller for Nathan’s WowWee CoderMIP (same BLE protocol as the original MiP). Open it in Chrome on a computer, or in the Bluefy browser on iPhone. Safari cannot talk to the robot.
+
+This is an unofficial page. It is not affiliated with WowWee.
+
+## Files
+
+- `index.html` — the whole app (inline CSS and JavaScript, no build step)
+- `check.mjs` — syntax and protocol-encoding checks (no robot required)
+
+Source on the box: `/workspace/mip-controller/`
+Copy on the Mac mini: `~/mip-controller/index.html`
+
+## Open it on the Mac mini (Chrome)
+
+Web Bluetooth will not run from a `file://` URL. It will run from `http://localhost`.
+
+1. Power on the CoderMIP and set it upright on a clear floor.
+2. In Terminal:
+
+   ```bash
+   cd ~/mip-controller
+   python3 -m http.server 8000
+   ```
+
+3. Open [http://localhost:8000](http://localhost:8000) in Google Chrome (not Safari).
+4. Click **Connect**. Pick the robot (often named like `WowWee-MiP-#####`). If it does not appear, click **Browse all devices** and select it there.
+5. When the status reads Connected, the chest LED and a status request should follow. Try **Read status**, then a short joystick nudge, then **Stop**.
+
+Leave the Terminal window open while you use the page. Stop the server with Ctrl+C when you are done.
+
+## Open it on iPhone (Bluefy)
+
+Safari, and Chrome on iOS, do not support Web Bluetooth. Use the free [Bluefy](https://apps.apple.com/app/bluefy-web-ble-browser/id1492822055) browser.
+
+Bluefy also requires a **secure context**: HTTPS, or localhost. A plain `http://<Mac-LAN-IP>:8000` page usually will **not** be allowed to use Bluetooth.
+
+This copy is only on the Mac right now. GitHub is not signed in on the box, and nothing was published under Nathan’s name. To use the phone, host the same `index.html` on HTTPS first. Options, if Nathan approves one:
+
+- Sign in to GitHub (`gh auth login`) and put the file on GitHub Pages (the URL would be under that GitHub account).
+- Drag `index.html` onto a static host such as Netlify Drop, Cloudflare Pages, or tiiny.host (some of these now require an account).
+- A temporary HTTPS tunnel to the Mac’s local server (ngrok, Cloudflare Tunnel, and similar; usually needs an account).
+
+Once there is an `https://…` URL, open it in Bluefy, allow Bluetooth, then Connect as above. Keep Bluefy in the foreground while driving.
+
+## What the controls do
+
+| Control | Protocol command | Notes |
+| --- | --- | --- |
+| Joystick / WASD / arrows | Continuous Drive `0x78` every 50 ms | Release or Space / Stop sends Stop `0x77` |
+| Crazy drive | Same `0x78`, crazy speed bands `0x81–0xFF` | Off by default. Documented in the official table |
+| Stop | `0x77` | Also sent when the stick is released |
+| Get up | `0x23`, `0x02` | Tries front or back if the angle is right |
+| Fall over (back) | Set Position `0x08`, `0x00` | Tips the robot onto its back |
+| Read status | `0x79` (plus volume, mode, firmware) | Battery is mapped from `0x4D` = 4.0 V to `0x7C` = 6.4 V |
+| Chest color / off | Set Chest LED `0x84` | RGB 0–255 |
+| Flash chest | Flash Chest LED `0x89` | 200 ms on / 200 ms off |
+| Head / eye LEDs | Set Head LED `0x8A` | 0=off, 1=on, 2=slow blink, 3=fast blink for four lights |
+| Volume slider | Set Volume `0x15`, 0–7 | Official docs: saved across power-off |
+| Play / stop sound | Play Sound `0x06` | Indexes 1–106; **105 stops playback** |
+| Game mode | Set Game Mode `0x76` | Switch back to **App** (`0x01`) before driving |
+| Sleep | `0xFA` | Asks first. Powers down Bluetooth until you wake the robot |
+
+On connect the page sets **App** mode (`0x76 0x01`) so gesture/radar mode does not fight the joystick, then requests status, volume, mode, firmware, and the chest LED color.
+
+## Protocol sources (verified, not invented)
+
+UUIDs and connection notes, from [WowWeeLabs/MiP-BLE-Protocol README](https://github.com/WowWeeLabs/MiP-BLE-Protocol):
+
+- Send Data Service `0xFFE5`, write characteristic `0xFFE9`
+- Receive Data Service `0xFFE0`, notify characteristic `0xFFE4`
+- Those services appear **only after you connect**. Advertising may show `0xFFF0` / `0xFFB0`, which the README says to ignore for communication.
+- Product ID in manufacturer data is `5`. Default name in WowWee’s Windows SDK and in [vlimit/mip](https://github.com/vlimit/mip): `WowWee-MiP-xxxxx`.
+- Outbound commands are raw bytes. Inbound notifications are an ASCII hex string (example in the README: send `0x14`, receive ASCII `140E021B07`). The page also accepts raw binary if the payload is not ASCII hex, which some ports report.
+
+Command bytes and payload layouts: [MiP-Protocol.md](https://github.com/WowWeeLabs/MiP-BLE-Protocol/blob/master/MiP-Protocol.md)
+
+Cross-checks (same UUIDs / opcodes, used only to confirm encoding, not as a substitute for the official table):
+
+- [adamgreen/MiP](https://github.com/adamgreen/MiP) — `ffe0`/`ffe4`, `ffe5`/`ffe9`
+- [arnaud-ramey/libmip](https://github.com/arnaud-ramey/libmip) — Continuous Drive `0x78` bands, including `0x00` = no motion on an axis
+- Official iOS SDK [`MipCommandValues.h`](https://github.com/WowWeeLabs/MiP-iOS-SDK/blob/master/WowWeeMiPSDK.framework/Headers/MipCommandValues.h) — sound index names 1–106, and confirmation that `0x08` is “fall over”
+
+The CoderMIP advertising name was not independently documented in those sources. If it is not `WowWee-MiP-…` or `Coder…`, use **Browse all devices**.
+
+## What was tested, and what was not
+
+Tested on the box, without a robot:
+
+- JavaScript syntax (`node --check`)
+- Drive-byte encoding against the official `0x78` ranges
+- Notification parsing (ASCII hex and raw binary)
+- Battery voltage mapping
+- The HTML loads as a document with the expected controls
+
+Not tested, because there is no robot on this machine:
+
+- Actual BLE connect / write / notify against a CoderMIP
+- Bluefy on iPhone
+- Whether this CoderMIP’s firmware sends ASCII hex or raw notifications
+- Fit of “Crazy drive,” fall-over, get-up, and game modes on this hardware
+
+**First things for Nathan to try:** Connect, confirm the name in the status line, tap **Read status** (battery and position should appear if notifications work), set the chest LED to a new color, play a short sound (try 29, “Go”), then a gentle joystick move and **Stop**. If the robot ignores the stick, set Game mode back to **App**. If status stays blank but motion works, writes are fine and only notifications need a look.
+
+## Hosting note
+
+`gh` on the box is not logged in, so this was not published to GitHub Pages. No other public HTTPS host was used.

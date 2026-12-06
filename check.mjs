@@ -32,7 +32,7 @@ function same(a, b, msg) {
   assert(JSON.stringify(a) === JSON.stringify(b), msg + " got " + JSON.stringify(a) + " expected " + JSON.stringify(b));
 }
 
-assert(P.APP_VERSION === "v7", "APP_VERSION v7");
+assert(P.APP_VERSION === "v8", "APP_VERSION v8");
 assert(P.UUID.sendService.includes("ffe5"), "send service");
 assert(P.UUID.sendChar.includes("ffe9"), "send char");
 assert(P.UUID.recvService.includes("ffe0"), "recv service");
@@ -158,7 +158,7 @@ assert(P.CUSTOM_MODES.guard.sense === 0x04 && P.CUSTOM_MODES.shy.sense === 0x04 
 assert(P.CUSTOM_MODES.gesture.sense === 0x02, "gesture mode sense 0x02");
 assert(P.CUSTOM_MODES.clap.claps === true, "clap mode needs claps");
 assert(P.SPEED_CAP_DEFAULT === 0.5, "default speed cap is moderate");
-assert(P.clampSpeedCap(5) === 1 && P.clampSpeedCap(-1) === 0.1 && P.clampSpeedCap("x") === 0.5, "clampSpeedCap");
+assert(P.clampSpeedCap(5) === 1 && P.clampSpeedCap(-1) === 0.3 && P.clampSpeedCap("x") === 0.5, "clampSpeedCap (floor 30%)");
 assert(P.scaleSpeed(0, 0.5) === 0, "scaleSpeed zero");
 assert(P.scaleSpeed(1, 0.5) === 0.5 && P.scaleSpeed(-1, 0.5) === -0.5, "scaleSpeed cap");
 assert(P.scaleSpeed(0.01, 0.5) > P.DEADZONE, "scaleSpeed clears the dead zone");
@@ -233,7 +233,34 @@ for (const id of ["cmStopAllBtn","cmStatus","cmSpeed","cmBtn_guard","cmBtn_clap"
   assert(html.includes('id="' + id + '"'), "missing #" + id);
 }
 
-console.log("ok: syntax, v7, custom-mode helpers, UUIDs, drive encoding, notify parse, sensors, error mapping, markup");
+// ---- v8 real-device hardening ----
+assert(P.MIN_DRIVE_POWER === 0.3 && P.SPEED_CAP_MIN === 0.3, "drive power floor");
+for (const v of [0.05, 0.2, 0.35, 0.4, 1]) {
+  for (const cap of [0.3, 0.5, 1]) {
+    const band = P.encodeContinuousDrive(P.scaleSpeed(v, cap), 0, false)[1];
+    assert(band >= 0x08 && band <= 0x20, "forward band for v=" + v + " cap=" + cap + " is 0x" + band.toString(16) + " (never below 0x08)");
+    const tb = P.encodeContinuousDrive(0, P.scaleSpeed(v, cap), false)[2];
+    assert(tb >= 0x48 && tb <= 0x60, "turn band 0x" + tb.toString(16));
+  }
+}
+// time scale is honored only inside the harness
+assert(P.timeScaleFrom(null) === 1 && P.timeScaleFrom({}) === 1, "no scale by default");
+assert(P.timeScaleFrom({ __MIP_TIME_SCALE: 5 }) === 1, "scale without harness marker is ignored");
+assert(P.timeScaleFrom({ __MIP_HARNESS_MODE: "success", __MIP_TIME_SCALE: 5 }) === 5, "scale honored in harness");
+for (const bad of [0, -2, NaN, undefined, "x", Infinity]) assert(P.timeScaleFrom({ __MIP_HARNESS_MODE: "success", __MIP_TIME_SCALE: bad }) === 1, "bad scale " + bad);
+// orientation gating
+assert(P.positionKnown(2, 100, 1) && !P.positionKnown(null, 100, 1) && !P.positionKnown(0, null, 1), "known/unknown");
+assert(!P.positionKnown(0, P.POSITION_STALE_MS + 1, 1) && P.positionKnown(0, P.POSITION_STALE_MS - 1, 1), "stale after 10 s");
+assert(P.positionKnown(0, 900, 10) && !P.positionKnown(0, 1100, 10), "stale threshold scales with the test clock");
+assert(!P.shouldPauseForPosition(2, 5, 9999, 1), "upright never pauses");
+assert(P.shouldPauseForPosition(0, 1, 0, 1) && P.shouldPauseForPosition(1, 1, 0, 1) && P.shouldPauseForPosition(5, 1, 0, 1) && P.shouldPauseForPosition(6, 1, 0, 1), "lying down pauses immediately");
+assert(!P.shouldPauseForPosition(3, 1, 0, 1), "one picked-up reading is not a fall");
+assert(!P.shouldPauseForPosition(3, 2, 200, 1), "two readings too close together");
+assert(P.shouldPauseForPosition(3, 2, 1500, 1) && P.shouldPauseForPosition(4, 3, 4000, 1), "persistent picked up / hand stand pauses");
+for (const id of ["cmHint","cmTestMoveBtn","cmTestTurnBtn","cmTestOut"]) assert(html.includes('id="' + id + '"'), "missing #" + id);
+assert(/id="cmSpeed" type="range" min="30"/.test(html), "speed slider floor 30%");
+
+console.log("ok: syntax, v8, custom-mode helpers, UUIDs, drive encoding, notify parse, sensors, error mapping, markup");
 
 const started = Date.now();
 try {

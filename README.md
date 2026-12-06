@@ -5,7 +5,24 @@ A single-page controller for Nathan’s WowWee CoderMIP (same BLE protocol as th
 This is an unofficial page. It is not affiliated with WowWee.
 
 Live page: <https://nmus999.github.io/mip-controller/>  
-Current app version: **v7**. Cache-bust: <https://nmus999.github.io/mip-controller/?v=7>
+Current app version: **v8**. Cache-bust: <https://nmus999.github.io/mip-controller/?v=8>
+
+## v8 notes: custom modes that report what they are doing
+
+v7 modes could look armed while nothing happened. v8 fixes and diagnoses that:
+
+- **Guard re-arm bug**: the arming timer was never cleared, so "Guard armed" was logged every second. It is now cleared; it logs once.
+- **Every notification is logged with raw bytes**: `RX raw <bytes> => <parsed> [ASCII-hex decoded|binary]` (weight replies are throttled).
+- **Sensing setup is always re-sent on Start** (0x0C or 0x1E), then verified with 0x0D / 0x1F; one automatic re-send on mismatch. The log shows `Mode X started. Sensing requested: radar (0x0C 0x04)`.
+- **GATT writes time out after 4 s** and the setup writes no longer block Start, so a stuck write cannot lock the mode. A start lock stuck for over 4 s is cleared.
+- **Orientation**: unknown or stale (over 10 s) readings never block Start. Only a fresh not-upright reading refuses it. Lying-down positions pause a running mode at once; picked up / hand stand need two readings at least 1 s apart.
+- **Visible refusals**: every refusal appears in the mode's own line (warning colour), in the status line and in the log. A hint under the Custom modes title says why Start is disabled.
+- **Waiting hint**: if no radar / gesture / clap event arrives for 5 s, a hint and log line say so.
+- **Test move / Test turn buttons** drive 1 s forward or about 90° through the custom-mode path and compare the odometer before and after.
+- **Speed floor**: drive bands never go below 0x08 and the speed slider minimum is 30%, since slow bands stall on a weak battery.
+- **Test-only time scale** (`__MIP_TIME_SCALE`) is honoured only when `window.__MIP_HARNESS_MODE` is set, so it cannot leak into production.
+- Weight polling pauses while a custom mode runs.
+- `harness.mjs` has a realistic mock robot (ASCII-hex notifications, slow and hung writes, sensing that only works if enabled). `ONLY=<regex> node harness.mjs` runs a subset.
 
 ## v7 notes: custom modes
 

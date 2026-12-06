@@ -56,7 +56,11 @@ const mockSource = () => {
     disconnected: 0,
     requestDelays: 80,
     hangConnect: mode === "hangConnect",
-    failWriteAppOnce: false
+    failWriteAppOnce: false,
+    // realistic-robot options (all opt-in so the older tests are unchanged)
+    robotModel: false, ascii: false, writeDelay: 20, noNotify: false,
+    hangOp: -1, hangNext: 0,
+    robot: { app: false, sense: 0, clap: false, position: 2, battery: 0x60, odoCm: 0, minBand: 1 }
   };
 
   class FakeChar {
@@ -77,12 +81,18 @@ const mockSource = () => {
         err.name = "NetworkError";
         throw err;
       }
+      if (state.hangNext > 0 && bytes[0] === state.hangOp) {
+        state.hangNext--;
+        state.hung = (state.hung || 0) + 1;
+        return new Promise(() => {}); // a GATT write that never completes
+      }
       state.inflight++;
       state.maxInflight = Math.max(state.maxInflight, state.inflight);
       if (state.inflight > 1) state.overlapErrors++;
-      await new Promise((r) => setTimeout(r, 20));
+      await new Promise((r) => setTimeout(r, state.writeDelay));
       state.writes.push({ kind, bytes, t: performance.now() });
       state.inflight--;
+      if (state.robotModel) robotReact(bytes);
     }
     writeValue(buf) { return this._write(buf, "writeValue"); }
     writeValueWithoutResponse(buf) { return this._write(buf, "writeValueWithoutResponse"); }
@@ -90,6 +100,7 @@ const mockSource = () => {
       (this._listeners || (this._listeners = [])).push({ type, fn });
     }
     emitNotify(bytes, ascii) {
+      if (state.noNotify) return;
       let raw;
       if (ascii) {
         const hex = Array.from(bytes, (b) => Number(b).toString(16).padStart(2, "0")).join("").toUpperCase();
@@ -105,6 +116,28 @@ const mockSource = () => {
     startNotifications() { return Promise.resolve(); }
   }
 
+  function robotReact(bytes) {
+    const r = state.robot;
+    const later = (b) => setTimeout(() => notifyChar.emitNotify(b, state.ascii), 30);
+    switch (bytes[0]) {
+      case 0x76: if (bytes[1] === 1) { r.app = true; r.sense = 0; r.clap = false; } break; // App cancels gesture/radar; clap off
+      case 0x0C: if (r.app) r.sense = bytes[1]; break;
+      case 0x1E: r.clap = bytes[1] === 1; break;
+      case 0x0D: later([0x0D, r.sense]); break;
+      case 0x1F: later([0x1F, r.clap ? 1 : 0, 0x00, 0x96]); break;
+      case 0x79: later([0x79, r.battery, r.position]); break;
+      case 0x81: later([0x81, 0x00]); break;
+      case 0x82: later([0x82, r.app ? 1 : 5]); break;
+      case 0x85: { const raw = Math.round(r.odoCm * 48.5); later([0x85, (raw >>> 24) & 255, (raw >>> 16) & 255, (raw >>> 8) & 255, raw & 255]); break; }
+      case 0x78: {
+        const b1 = bytes[1];
+        const band = b1 >= 0x21 && b1 <= 0x40 ? b1 - 0x20 : (b1 >= 1 && b1 <= 0x20 ? b1 : 0);
+        if (band >= r.minBand) r.odoCm += 0.5; // the robot only moves if the speed is above its stall threshold
+        break;
+      }
+      default: break;
+    }
+  }
   const writeChar = new FakeChar("0000ffe9-0000-1000-8000-00805f9b34fb", true);
   const notifyChar = new FakeChar("0000ffe4-0000-1000-8000-00805f9b34fb", false);
 
@@ -178,7 +211,16 @@ const mockSource = () => {
     state, device, notifyChar,
     fireDisconnect() { device.gatt.disconnect(); },
     setMode(m) { state.mode = m; window.__MIP_HARNESS_MODE = m; },
-    emitNotify(bytes, ascii) { notifyChar.emitNotify(bytes, ascii); }
+    emitNotify(bytes, ascii) { notifyChar.emitNotify(bytes, ascii); },
+    // Events a real robot would only send if it was configured correctly (App mode, then 0x0C / 0x1E).
+    robotEvent(kind, payload) {
+      const r = state.robot;
+      const ok = kind === "radar" ? r.sense === 4 : kind === "gesture" ? r.sense === 2 : kind === "clap" ? r.clap : true;
+      if (!ok || state.noNotify) return false;
+      const code = kind === "radar" ? 0x0C : kind === "gesture" ? 0x0A : 0x1D;
+      notifyChar.emitNotify([code, payload], state.ascii);
+      return true;
+    }
   };
 };
 
@@ -188,7 +230,7 @@ async function withPage(browser, url, mode, fn) {
   await page.addInitScript((m) => { window.__MIP_HARNESS_MODE = m; }, mode);
   await page.addInitScript(mockSource);
   await page.goto(url, { waitUntil: "domcontentloaded" });
-  await page.waitForFunction(() => document.getElementById("debugLog") && /Page ready v7/.test(document.getElementById("debugLog").textContent || ""));
+  await page.waitForFunction(() => document.getElementById("debugLog") && /Page ready v8/.test(document.getElementById("debugLog").textContent || ""));
   try {
     return await fn(page);
   } finally {
@@ -207,6 +249,7 @@ async function run() {
   });
   const results = [];
   const test = async (name, mode, fn) => {
+    if (process.env.ONLY && !new RegExp(process.env.ONLY).test(name)) return;
     try {
       await withPage(browser, url, mode, fn);
       results.push("PASS " + name);
@@ -232,7 +275,7 @@ async function run() {
         app: window.MipProtocol && window.MipProtocol.APP_VERSION
       };
     });
-    if (info.ver !== "v7" || info.app !== "v7") fail("version badge/protocol is " + info.ver + "/" + info.app);
+    if (info.ver !== "v8" || info.app !== "v8") fail("version badge/protocol is " + info.ver + "/" + info.app);
     if (!info.versionInStatus) fail("version label is not next to the status line");
     if (!info.lastIsDebug || !info.debugAfterFooter) fail("debug log is not at the bottom of the page");
     const sensorBeforeDebug = await page.evaluate(() => {
@@ -589,6 +632,7 @@ async function run() {
     await page.waitForFunction(CONNECTED, { timeout: 8000 });
     await page.waitForFunction(() => window.__harness.state.writes.length > 0, { timeout: 4000 });
   }
+  const startedOk = (page, id) => page.waitForFunction((i) => { const c = window.__mipCustomState(); return c.active === i && !c.starting; }, id, { timeout: 8000 });
   const wlen = (page) => page.evaluate(() => window.__harness.state.writes.length);
   const wafter = (page, n) => page.evaluate((i) => window.__harness.state.writes.slice(i), n);
   const hasW = (list, ...bytes) => list.some((w) => bytes.every((b, i) => w.bytes[i] === b));
@@ -824,6 +868,7 @@ async function run() {
     // play once
     const n0 = await wlen(page);
     await click(page, "rtPlayBtn");
+    await startedOk(page, "routine");
     await page.waitForFunction(() => document.getElementById("rtStopBtn").disabled && !document.querySelector("#cmBox_routine.running"), { timeout: 12000 });
     const w = await wafter(page, n0);
     if (!hasW(w, 0x06, 29, 0)) fail("sound step missing");
@@ -876,13 +921,13 @@ async function run() {
     // cap: 100% vs 20% max forward band during a gesture drive
     await setSel(page, "cmSpeed", 100);
     await click(page, "cmBtn_gesture");
-    await page.waitForTimeout(150);
+    await startedOk(page, "gesture");
     let n = await wlen(page);
     await emit(page, [0x0A, 0x0F]);
     await page.waitForFunction((i) => window.__harness.state.writes.slice(i).some((w) => w.bytes[0] === 0x77), n, { timeout: 4000 });
     const fast = maxFwdBand(await wafter(page, n));
-    await setSel(page, "cmSpeed", 20);
-    if (await text(page, "cmSpeedOut") !== "20%") fail("speed label " + await text(page, "cmSpeedOut"));
+    await setSel(page, "cmSpeed", 30);
+    if (await text(page, "cmSpeedOut") !== "30%") fail("speed label " + await text(page, "cmSpeedOut"));
     n = await wlen(page);
     await emit(page, [0x0A, 0x0F]);
     await page.waitForFunction((i) => window.__harness.state.writes.slice(i).some((w) => w.bytes[0] === 0x77), n, { timeout: 4000 });
@@ -1060,7 +1105,7 @@ async function run() {
     if (!hasW(afterFall, 0x77) || !hasW(afterFall, 0x06, 105)) fail("fall pause did not send Stop + stop-sound");
     n = await wlen(page);
     await click(page, "cmBtn_guard");
-    await page.waitForTimeout(250);
+    await page.waitForTimeout(1200);
     if ((await running(page)).length) fail("mode started while not upright");
     if (!/not upright/.test(await text(page, "cmStatus"))) fail("refusal message: " + await text(page, "cmStatus"));
     if (hasW(await wafter(page, n), 0x0C, 0x04)) fail("sense mode was turned on for a refused start");
@@ -1111,6 +1156,237 @@ async function run() {
     await page.waitForFunction((i) => window.__harness.state.writes.slice(i).some((w) => w.bytes[0] === 0x77), n2, { timeout: 3000 });
     await page.waitForTimeout(300);
     if (hasW(await wafter(page, n2), 0x1E, 0x00)) fail("claps were disabled although they were on before the mode");
+  });
+
+
+  // ---------- v8: real-device failure paths ----------
+  const robot = (page, patch) => page.evaluate((p) => { Object.assign(window.__harness.state, p.state || {}); Object.assign(window.__harness.state.robot, p.robot || {}); }, patch);
+  const robotState = (page) => page.evaluate(() => JSON.parse(JSON.stringify(window.__harness.state.robot)));
+
+  await test("v8 realistic robot: guard works with ASCII-hex events and slow (90 ms) writes; logs started/sensing/events", "success", async (page) => {
+    await robot(page, { state: { robotModel: true, ascii: true, writeDelay: 90 } });
+    await connectApp(page, 5);
+    await robot(page, {});
+    await click(page, "cmBtn_guard");
+    await startedOk(page, "guard");
+    await page.waitForFunction(() => window.__harness.state.robot.sense === 4, { timeout: 4000 });
+    await page.waitForFunction(() => /ARMED/.test(document.getElementById("cmSt_guard").textContent), { timeout: 6000 });
+    const delivered = await page.evaluate(() => window.__harness.robotEvent("radar", 3));
+    if (!delivered) fail("robot was not in radar mode, so it would never have sent a radar event");
+    await page.waitForFunction(() => document.getElementById("guardCount").textContent === "1", { timeout: 4000 });
+    await page.waitForTimeout(2600); // the arming timer must have stopped (v7 logged "Guard armed" every second)
+    const log = await text(page, "debugLog");
+    const armedLines = log.split("\n").filter((l) => /Guard armed/.test(l)).length;
+    if (armedLines !== 1) fail("Guard armed logged " + armedLines + " times");
+    if (!/RX raw 0x30 0x43 0x30 0x33 => 0x0C 0x03 \[ASCII-hex decoded\]/.test(log)) fail("raw RX bytes of the radar event not logged:\n" + log.slice(0, 2000));
+    if (!/RX raw 0x79 .* => 0x79 .* \[binary\]|RX raw 0x37 0x39/.test(log)) fail("status RX raw not logged");
+    for (const re of [/Start requested: Guard/, /Mode Guard started\. Sensing requested: radar \(0x0C 0x04\)/, /TX 0x0C 0x04/, /TX 0x0D/, /RX radar\/gesture mode 0x0D 0x04 \(radar\)/, /Radar event Under 10 cm \(mode Guard\)/, /Guard trigger #1/]) {
+      if (!re.test(log)) fail("log is missing " + re + "\n" + log.slice(0, 2500));
+    }
+    await click(page, "cmBtn_guard");
+    await noOverlap(page);
+  });
+
+  await test("v8 stale state: Start always re-sends 0x0C / 0x1E even if the page thinks sensing is already on", "success", async (page) => {
+    await robot(page, { state: { robotModel: true, ascii: true } });
+    await connectApp(page, 5);
+    await setSel(page, "senseMode", 4);
+    await page.evaluate(() => { const c = document.getElementById("clapEnable"); c.checked = true; c.dispatchEvent(new Event("change", { bubbles: true })); });
+    await page.waitForFunction(() => window.__harness.state.robot.sense === 4 && window.__harness.state.robot.clap, { timeout: 3000 });
+    // the robot silently drops its settings (e.g. an App-mode write or firmware reset)
+    await robot(page, { robot: { sense: 0, clap: false } });
+    const n = await wlen(page);
+    await click(page, "cmBtn_shy");
+    await startedOk(page, "shy");
+    await waitW(page, n, 0x0C, 0x04);
+    if ((await robotState(page)).sense !== 4) fail("robot never got radar mode back");
+    await click(page, "cmBtn_shy");
+    await page.waitForTimeout(400);
+    await robot(page, { robot: { sense: 0, clap: false } });
+    const n2 = await wlen(page);
+    await click(page, "cmBtn_clap");
+    await startedOk(page, "clap");
+    await waitW(page, n2, 0x1E, 0x01);
+    if (!(await robotState(page)).clap) fail("robot never got clap detection back");
+    if (!(await page.evaluate(() => window.__harness.robotEvent("clap", 4)))) fail("clap event could not be delivered");
+    await page.waitForFunction(() => /4 claps/.test(document.getElementById("clapLast").textContent), { timeout: 3000 });
+    await click(page, "cmBtn_clap");
+  });
+
+  await test("v8 verification: robot reply to 0x0D / 0x1F that disagrees triggers one re-send", "success", async (page) => {
+    await robot(page, { state: { robotModel: true, ascii: true } });
+    await connectApp(page, 5);
+    // simulate by making the robot forget sense right after the first 0x0C write
+    await page.evaluate(() => {
+      const st = window.__harness.state;
+      let once = true;
+      const t = setInterval(() => { if (once && st.robot.sense === 2) { once = false; st.robot.sense = 0; clearInterval(t); } }, 5);
+    });
+    await click(page, "cmBtn_gesture");
+    await startedOk(page, "gesture");
+    await page.waitForFunction(() => /re-sending 0x0C once/.test(document.getElementById("debugLog").textContent), { timeout: 5000 });
+    await page.waitForFunction(() => window.__harness.state.robot.sense === 2, { timeout: 4000 });
+    await click(page, "cmBtn_gesture");
+  });
+
+  await test("v8 orientation gating: unknown or stale never blocks; fresh not-upright is refused visibly; persistent picked-up pauses", "success", async (page) => {
+    await connectApp(page, 5);
+    // (a) robot does not answer status at all -> unknown -> allowed
+    await click(page, "cmBtn_gesture");
+    await startedOk(page, "gesture");
+    if (!/Orientation unknown or stale/.test(await text(page, "debugLog"))) fail("unknown orientation not logged");
+    await click(page, "cmBtn_gesture");
+    await page.waitForTimeout(300);
+    // (b) an old picked-up reading must not block when the robot now answers "upright"
+    await robot(page, { state: { robotModel: true, ascii: true } });
+    await emit(page, [0x79, 0x60, 0x03]);
+    await page.waitForTimeout(100);
+    await click(page, "cmBtn_clap");
+    await startedOk(page, "clap");
+    // one picked-up reading does not pause; a lasting one does (robot reports picked up)
+    await emit(page, [0x79, 0x60, 0x03]);
+    await page.waitForTimeout(100);
+    if ((await running(page)).length !== 1) fail("one picked-up reading paused the mode");
+    await robot(page, { robot: { position: 3 } });
+    await page.waitForFunction(() => !document.querySelector(".cm-mode.running"), { timeout: 8000 });
+    if (!/fall|upright/i.test(await text(page, "cmSt_clap"))) fail("pause reason " + await text(page, "cmSt_clap"));
+    // (c) fresh not-upright reading -> refused, visibly, in the mode's own line, the status line and the log
+    await robot(page, { robot: { position: 0 } });
+    await click(page, "cmBtn_guard");
+    await page.waitForFunction(() => /not upright/.test(document.getElementById("cmSt_guard").textContent), { timeout: 4000 });
+    const vis = await page.evaluate(() => ({
+      own: document.getElementById("cmSt_guard").textContent, warn: document.getElementById("cmSt_guard").classList.contains("cm-warn"),
+      status: document.getElementById("cmStatus").textContent, log: document.getElementById("debugLog").textContent
+    }));
+    if (!vis.warn || !/not upright/.test(vis.status) || !/NOT started/.test(vis.log)) fail("refusal not visible everywhere: " + JSON.stringify(vis));
+    // (d) robot stands up again: next Start works
+    await robot(page, { robot: { position: 2 } });
+    await click(page, "cmBtn_guard");
+    await startedOk(page, "guard");
+    await click(page, "cmBtn_guard");
+  });
+
+  await test("v8 why-disabled hint: not connected, and App-mode requirement are explained on screen", "success", async (page) => {
+    if (!/not connected/i.test(await text(page, "cmHint"))) fail("no reason while disconnected: " + await text(page, "cmHint"));
+    await connectApp(page, 5);
+    if (await text(page, "cmHint")) fail("hint should be empty when ready: " + await text(page, "cmHint"));
+    await page.evaluate(() => { document.getElementById("mode").value = "4"; window.__mipSetGameMode(4); });
+    await page.waitForFunction(() => /App/.test(document.getElementById("cmHint").textContent), { timeout: 4000 });
+    if (!/Set mode/.test(await text(page, "cmHint"))) fail("firmware-mode reason: " + await text(page, "cmHint"));
+  });
+
+  await test("v8 hung GATT write does not stall start, the queue, or sensing", "success", async (page) => {
+    await robot(page, { state: { robotModel: true, ascii: true, hangOp: 0x0C, hangNext: 1 } });
+    await connectApp(page, 5);
+    await click(page, "cmBtn_guard");
+    await startedOk(page, "guard"); // the UI must not hang waiting for the stuck write
+    await page.waitForFunction(() => /GATT write 0x0C 0x04 timed out/.test(document.getElementById("debugLog").textContent), { timeout: 8000 });
+    // the verification read (0x0D) shows the robot never got radar mode, so it is re-sent and works
+    await page.waitForFunction(() => window.__harness.state.robot.sense === 4, { timeout: 10000 });
+    if (!(await page.evaluate(() => window.__harness.robotEvent("radar", 2)))) fail("radar still not enabled after recovery");
+    await click(page, "cmBtn_guard");
+  });
+
+  await test("v8 test move: custom drive path reports odometer; says so when the robot does not move; drive log is throttled", "success", async (page) => {
+    await robot(page, { state: { robotModel: true, ascii: true } });
+    await connectApp(page, 1);
+    const n = await wlen(page);
+    await click(page, "cmTestMoveBtn");
+    await page.waitForFunction(() => /Test move done/.test(document.getElementById("cmTestOut").textContent), { timeout: 10000 }).catch(async (e) => { console.error("DBG", await text(page, "cmTestOut"), (await text(page, "debugLog")).split("\n").slice(0, 25).join("\n")); throw e; });
+    const out = await text(page, "cmTestOut");
+    if (!/custom drive path works/.test(out)) fail("test move verdict: " + out);
+    const w = await wafter(page, n);
+    const drive = w.filter((x) => x.bytes[0] === 0x78);
+    if (drive.length < 12) fail("expected ~20 drive packets in 1 s, got " + drive.length);
+    if (!drive.every((x) => x.bytes[1] >= 0x08 && x.bytes[1] <= 0x20 && x.bytes[2] === 0)) fail("test-move bands " + JSON.stringify(drive.slice(0, 3).map((x) => x.bytes)));
+    const span = drive[drive.length - 1].t - drive[0].t;
+    if (span < 800 || span > 1600) fail("1 s move lasted " + span + " ms");
+    if (cadence(w).worst > 130) fail("cadence " + JSON.stringify(cadence(w)));
+    if (!hasW(w.slice(w.indexOf(drive[drive.length - 1])), 0x77)) fail("no Stop after the move");
+    const lines = (await text(page, "debugLog")).split("\n").filter((l) => /custom drive/.test(l));
+    if (lines.length < 1 || lines.length > 4) fail("drive log lines not throttled: " + lines.length);
+    // robot that cannot move at this speed (stall threshold)
+    await robot(page, { robot: { minBand: 0x1A } });
+    await page.waitForFunction(() => !window.__mipCustomState().active && !document.getElementById("cmTestMoveBtn").disabled);
+    await click(page, "cmTestMoveBtn");
+    await page.waitForFunction(() => /did NOT move/.test(document.getElementById("cmTestOut").textContent), null, { timeout: 10000 }).catch(async (e) => { console.error("DBG", await text(page, "cmTestOut"), "\n", (await text(page, "debugLog")).split("\n").slice(0, 30).join("\n")); throw e; });
+    await page.waitForFunction(() => !window.__mipCustomState().active && !document.getElementById("cmTestMoveBtn").disabled);
+    await click(page, "cmTestTurnBtn");
+    await page.waitForFunction(() => /Test turn done/.test(document.getElementById("cmTestOut").textContent), { timeout: 10000 });
+    const turn = await wafter(page, n);
+    if (!turn.some((x) => x.bytes[0] === 0x78 && x.bytes[1] === 0 && x.bytes[2] >= 0x41 && x.bytes[2] <= 0x60)) fail("test turn drive bytes missing");
+  });
+
+  await test("v8 time scale cannot leak: outside the harness marker a 1 s move really lasts 1 s, even with scale 0", "success", async (page) => {
+    await robot(page, { state: { robotModel: true, ascii: true } });
+    await connectApp(page, 1);
+    await page.evaluate(() => { window.__MIP_TIME_SCALE = 0; delete window.__MIP_HARNESS_MODE; });
+    const n = await wlen(page);
+    await click(page, "cmTestMoveBtn");
+    await page.waitForFunction(() => /Test move done/.test(document.getElementById("cmTestOut").textContent), { timeout: 10000 });
+    const drive = (await wafter(page, n)).filter((x) => x.bytes[0] === 0x78);
+    const span = drive[drive.length - 1].t - drive[0].t;
+    if (span < 850) fail("move too short (" + span + " ms): time scale leaked into production");
+    await page.evaluate(() => { window.__MIP_TIME_SCALE = 25; });
+    await page.waitForFunction(() => !window.__mipCustomState().active && !document.getElementById("cmTestMoveBtn").disabled);
+    const m = await wlen(page);
+    await page.evaluate(() => { document.getElementById("cmTestOut").textContent = ""; });
+    await click(page, "cmTestMoveBtn");
+    await page.waitForFunction(() => /Test move done/.test(document.getElementById("cmTestOut").textContent) && !window.__mipCustomState().active, { timeout: 10000 });
+    const d2 = (await wafter(page, m)).filter((x) => x.bytes[0] === 0x78);
+    if (d2[d2.length - 1].t - d2[0].t < 850) fail("scale 25 without the harness marker shortened the move");
+  });
+
+  await test("v8 slow writes (150 ms): the queue stays bounded and Stop still follows a move", "success", async (page) => {
+    await robot(page, { state: { robotModel: true, ascii: true, writeDelay: 150 } });
+    await connectApp(page, 1);
+    await page.evaluate(() => { window.__maxQ = 0; window.__qt = setInterval(() => { const q = window.__mipCustomState().queued; if (q > window.__maxQ) window.__maxQ = q; }, 20); });
+    const n = await wlen(page);
+    await click(page, "cmTestMoveBtn");
+    await page.waitForFunction(() => /Test move done/.test(document.getElementById("cmTestOut").textContent), { timeout: 15000 });
+    const maxQ = await page.evaluate(() => { clearInterval(window.__qt); return window.__maxQ; });
+    if (maxQ > 9) fail("write queue grew to " + maxQ);
+    const w = await wafter(page, n);
+    if (!w.some((x) => x.bytes[0] === 0x78) || !hasW(w, 0x77)) fail("no drive / stop with slow writes");
+    if (!/backed up|custom drive/.test(await text(page, "debugLog"))) fail("no diagnostics for slow writes");
+  });
+
+  await test("v8 waiting hint: silent radar/gesture/clap shows a visible hint; events clear it; dead notifications are called out", "success", async (page) => {
+    await robot(page, { state: { robotModel: true, ascii: true } });
+    await connectApp(page, 5);
+    await click(page, "cmBtn_gesture");
+    await startedOk(page, "gesture");
+    await page.waitForFunction(() => /Waiting for gesture events/.test(document.getElementById("cmHint").textContent), { timeout: 6000 });
+    const hint = await text(page, "cmHint");
+    if (!/The robot is talking/.test(hint) || !/sense mode 2/.test(hint)) fail("hint lacks robot-state detail: " + hint);
+    if (!/HINT: Waiting for gesture/.test(await text(page, "debugLog"))) fail("hint not logged");
+    if (!(await page.evaluate(() => window.__harness.robotEvent("gesture", 0x0F)))) fail("gesture not delivered");
+    await page.waitForFunction(() => !/Waiting for/.test(document.getElementById("cmHint").textContent), { timeout: 4000 });
+    if (!/Gesture event|RX gesture/.test(await text(page, "debugLog"))) fail("gesture event not logged");
+    await click(page, "cmBtn_gesture");
+    await page.waitForTimeout(400);
+    // notifications dead
+    await robot(page, { state: { noNotify: true } });
+    await click(page, "cmBtn_clap");
+    await startedOk(page, "clap");
+    await page.waitForFunction(() => /Waiting for clap events/.test(document.getElementById("cmHint").textContent), { timeout: 6000 });
+    if (!/No data at all from the robot/.test(await text(page, "cmHint"))) fail("dead-notification hint: " + await text(page, "cmHint"));
+    await click(page, "cmBtn_clap");
+  });
+
+  await test("v8 routine and patrol move the robot with no sensors at all (movement path)", "success", async (page) => {
+    await robot(page, { state: { robotModel: true, ascii: true, noNotify: true } });
+    await connectApp(page, 5);
+    await setSel(page, "rtType", "forward");
+    await click(page, "rtAddBtn");
+    await click(page, "rtPlayBtn");
+    await page.waitForFunction(() => window.__harness.state.writes.some((w) => w.bytes[0] === 0x78 && w.bytes[1] >= 8), { timeout: 5000 });
+    await page.waitForFunction(() => !document.querySelector(".cm-mode.running"), { timeout: 8000 });
+    await click(page, "cmBtn_patrol");
+    await startedOk(page, "patrol");
+    const n = await wlen(page);
+    await page.waitForFunction((i) => window.__harness.state.writes.slice(i).filter((w) => w.bytes[0] === 0x78 && w.bytes[1] >= 8).length > 5, n, { timeout: 5000 });
+    await click(page, "cmBtn_patrol");
   });
 
   await browser.close();

@@ -197,6 +197,8 @@
     }
     .big-stop { width: 100%; min-height: 64px; font-size: 1.35rem; letter-spacing: .06em; background: #b3202f; border-color: #ff5d6c; }
     .cm-mode { border: 1px solid var(--line); border-radius: 12px; padding: 10px; margin-top: 12px; background: rgba(0,0,0,.12); }
+    .cm-hint { min-height: 1.2em; font-size: .85rem; color: var(--warn); margin: 0 0 6px; }
+    .cm-warn { color: var(--warn) !important; }
     .cm-mode.running { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(62,224,197,.25); }
     .rt-steps { margin: 8px 0 0; padding-left: 1.4rem; font-size: .9rem; }
     .rt-steps li { margin: 3px 0; }
@@ -265,7 +267,7 @@
 
   <section class="card">
     <div class="row" style="justify-content:space-between">
-      <div class="status"><span id="dot" class="dot"></span><div id="status">Disconnected</div><span id="verOut" class="ver">v7</span></div>
+      <div class="status"><span id="dot" class="dot"></span><div id="status">Disconnected</div><span id="verOut" class="ver">v8</span></div>
       <div class="row">
         <button id="connectBtn" class="primary" type="button">Connect</button>
         <button id="scanAllBtn" class="ghost" type="button">Browse all devices</button>
@@ -383,11 +385,17 @@
 
     <button id="cmStopAllBtn" type="button" class="danger big-stop">STOP ALL</button>
     <div id="cmStatus" class="readout" style="margin:10px 0">No custom mode running.</div>
+    <div id="cmHint" class="cm-hint" role="status"></div>
+    <div class="row" style="margin:8px 0">
+      <button id="cmTestMoveBtn" type="button" disabled>Test move: forward 1 s</button>
+      <button id="cmTestTurnBtn" type="button" disabled>Test turn: right 90°</button>
+    </div>
+    <div class="hint" id="cmTestOut" style="text-align:left;margin:0 0 8px">Test buttons use the same drive path as the custom modes and read the odometer to say whether the robot really moved.</div>
 
     <div class="grid two">
       <div>
         <label for="cmSpeed">Max speed for custom modes: <b id="cmSpeedOut">50%</b></label>
-        <input id="cmSpeed" type="range" min="10" max="100" step="5" value="50">
+        <input id="cmSpeed" type="range" min="30" max="100" step="5" value="50">
       </div>
       <div>
         <label for="cmTurnCal">Turn calibration, ms per 90° at 50% speed: <b id="cmTurnCalOut">800</b></label>
@@ -556,7 +564,7 @@ const UUID = {
   recvService: "0000ffe0" + BT_BASE,
   recvChar: "0000ffe4" + BT_BASE
 };
-const APP_VERSION = "v7";
+const APP_VERSION = "v8";
 function dbg(msg) {
   try {
     const el = document.getElementById("debugLog");
@@ -991,10 +999,34 @@ const CUSTOM_MODES = {
 };
 
 const SPEED_CAP_DEFAULT = 0.5;
-const SPEED_CAP_MIN = 0.1;
+const SPEED_CAP_MIN = 0.3;   // below ~0x08 MiP may not move at all on a weak cell
+const MIN_DRIVE_POWER = 0.3; // custom modes never command less than about band 0x08
 const SPEED_CAP_MAX = 1;
 const TURN_MS90_DEFAULT = 800; // ms for a 90 degree spin at 50% speed (calibratable)
 const TURN_CAL_CAP = 0.5;
+
+/** __MIP_TIME_SCALE is honored only inside the test harness (which defines __MIP_HARNESS_MODE). */
+function timeScaleFrom(w) {
+  if (!w || typeof w.__MIP_HARNESS_MODE !== "string") return 1;
+  const s = Number(w.__MIP_TIME_SCALE);
+  return (isFinite(s) && s > 0) ? s : 1;
+}
+
+const POSITION_STALE_MS = 10000;
+const FALLEN_POSITIONS = [0x00, 0x01, 0x05, 0x06];
+/** A reading older than POSITION_STALE_MS is treated as unknown (never blocks a start). */
+function positionKnown(pos, ageMs, scale) {
+  return pos != null && ageMs != null && ageMs <= POSITION_STALE_MS / (scale || 1);
+}
+/**
+ * Pause a running mode when lying down (on back, face down, tray, kickstand) immediately; for
+ * picked-up / hand-stand wait for two readings at least 1 s apart so a lurch while driving is not a "fall".
+ */
+function shouldPauseForPosition(pos, consecutive, sinceFirstMs, scale) {
+  if (pos === 0x02 || pos == null) return false;
+  if (FALLEN_POSITIONS.includes(pos)) return true;
+  return consecutive >= 2 && sinceFirstMs >= 1000 / (scale || 1);
+}
 
 function clampSpeedCap(v) {
   const n = Number(v);
@@ -1008,7 +1040,7 @@ function scaleSpeed(v, cap) {
   if (!n || !isFinite(n)) return 0;
   const c = clampSpeedCap(cap);
   const mag = Math.min(1, Math.abs(n));
-  const eff = Math.min(c, Math.max(DEADZONE + 0.02, mag * c));
+  const eff = Math.min(c, Math.max(MIN_DRIVE_POWER, mag * c));
   return n < 0 ? -eff : eff;
 }
 
@@ -1221,7 +1253,8 @@ const MipProtocol = {
   GESTURES, RADAR_RANGE, weightDegrees, weightLabel, odometerCm, encodeAsciiNotify,
   CUSTOM_MODES, SPEED_CAP_DEFAULT, clampSpeedCap, scaleSpeed, turnDurationMs, STEP_TYPES, normalizeStep,
   describeStep, routineToJson, parseRoutineJson, classifyDrive, recordedStep, CLAP_ACTIONS, CLAP_DEFAULTS,
-  GESTURE_ACTIONS, PATROL_PATTERNS, patrolSegments
+  GESTURE_ACTIONS, PATROL_PATTERNS, patrolSegments,
+  MIN_DRIVE_POWER, SPEED_CAP_MIN, timeScaleFrom, positionKnown, shouldPauseForPosition, POSITION_STALE_MS
 };
 if (typeof globalThis !== "undefined") globalThis.MipProtocol = MipProtocol;
 
@@ -1290,10 +1323,23 @@ function initUi() {
     guard: null,
     patrol: null,
     msgs: {},
-    lastMsg: "No custom mode running."
+    lastMsg: "No custom mode running.",
+    startedAt: 0,
+    ev: { radar: 0, gesture: 0, clap: 0 },
+    rx0: 0,
+    robotSense: null,
+    robotClap: null,
+    posBad: { n: 0, since: 0 },
+    startTimer: null,
+    driveLog: { at: 0, n: 0 },
+    skipLog: 0
   };
   state.queued = 0;
   state.position = null;
+  state.positionAt = null;
+  state.rxCount = 0;
+  state.rxAt = 0;
+  state.odoAt = 0;
 
   function setStatus(text, kind) {
     $("status").textContent = text;
@@ -1340,10 +1386,20 @@ function initUi() {
       state.lastTx = { label: formatCommandBytes(buf), at: Date.now(), bytes: Array.from(buf) };
       const isDrive = buf[0] === CMD.CONTINUOUS_DRIVE;
       if (!isDrive) dbg("TX " + formatCommandBytes(buf));
+      else if (cm.active) {
+        // custom-mode drive packets: log at most twice a second so the log stays readable
+        cm.driveLog.n++;
+        const nowMs = Date.now();
+        if (nowMs - cm.driveLog.at >= 500) {
+          dbg("TX " + formatCommandBytes(buf) + " (custom drive, " + cm.driveLog.n + " packets so far, throttled)");
+          cm.driveLog.at = nowMs;
+        }
+      }
       const props = state.writeChar.properties || {};
       const canWoR = !!props.writeWithoutResponse && typeof state.writeChar.writeValueWithoutResponse === "function";
-      if (canWoR) return state.writeChar.writeValueWithoutResponse(buf);
-      return state.writeChar.writeValue(buf);
+      const op = canWoR ? state.writeChar.writeValueWithoutResponse(buf) : state.writeChar.writeValue(buf);
+      // a hung GATT write must not stall the whole queue (and every mode) forever
+      return withTimeout(Promise.resolve(op), 4000, "GATT write " + formatCommandBytes(buf));
     });
   }
 
@@ -1400,8 +1456,23 @@ function initUi() {
 
   function handleNotify(event) {
     const view = event.target.value;
-    const bytes = parseNotify(new Uint8Array(view.buffer, view.byteOffset, view.byteLength));
-    if (!bytes.length) return;
+    const rawRx = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+    const bytes = parseNotify(rawRx);
+    if (!bytes.length) { dbg("RX raw (empty notification)"); return; }
+    {
+      const asciiForm = bytes.length * 2 === rawRx.length && !(rawRx.length === bytes.length);
+      const same = rawRx.length === bytes.length && bytes.every((b, i) => b === rawRx[i]);
+      // weight polls reply every second: log only when the value changes, or every 10th reply
+      let quiet = false;
+      if (bytes[0] === CMD.GET_WEIGHT) {
+        state.weightRx = (state.weightRx || 0) + 1;
+        quiet = state.lastWeightByte === bytes[1] && state.weightRx % 10 !== 1;
+        state.lastWeightByte = bytes[1];
+      }
+      if (!quiet) dbg("RX raw " + formatCommandBytes(Array.from(rawRx)) + " => " + formatCommandBytes(bytes) + (asciiForm && !same ? " [ASCII-hex decoded]" : " [binary]"));
+    }
+    state.rxCount++;
+    state.rxAt = Date.now();
     const cmd = bytes[0];
     if (cmd === CMD.GET_STATUS && bytes.length >= 3) {
       const volts = batteryVolts(bytes[1]);
@@ -1441,6 +1512,7 @@ function initUi() {
       const el = $("odoOut");
       if (el && odoCm != null) el.textContent = odoCm.toFixed(1) + " cm  (" + (odoCm / 100).toFixed(3) + " m)";
       dbg("RX odometer " + formatCommandBytes(bytes) + (odoCm != null ? " = " + odoCm.toFixed(1) + " cm" : ""));
+      state.odoAt = Date.now();
       if (odoCm != null) customOnOdo(odoCm);
     } else if (cmd === CMD.GESTURE_DETECT && bytes.length >= 2) {
       const name = GESTURES[bytes[1]] || ("0x" + bytes[1].toString(16));
@@ -1457,10 +1529,11 @@ function initUi() {
         customOnRadar(b);
         dbg("RX radar " + formatCommandBytes(bytes) + " (" + ((RADAR_RANGE[b] && RADAR_RANGE[b].label) || b) + ")");
       } else {
-        dbg("RX sense-mode echo " + formatCommandBytes(bytes));
+        dbg("RX 0x0C " + formatCommandBytes(bytes) + " not treated as radar (sense mode is " + state.senseMode + ")");
       }
     } else if (cmd === CMD.GET_RADAR_MODE && bytes.length >= 2) {
-      dbg("RX radar/gesture mode " + formatCommandBytes(bytes));
+      dbg("RX radar/gesture mode " + formatCommandBytes(bytes) + " (" + ({ 0: "off", 2: "gesture", 4: "radar" }[bytes[1]] || "?") + ")");
+      customOnSenseReply(bytes[1]);
     } else if (cmd === CMD.CLAP_TIMES && bytes.length >= 2) {
       pushEvent("Clap × " + bytes[1]);
       dbg("RX clap " + formatCommandBytes(bytes));
@@ -1470,6 +1543,7 @@ function initUi() {
       dbg("RX shake " + formatCommandBytes(bytes));
     } else if (cmd === CMD.SET_CLAP_ENABLED || cmd === CMD.GET_CLAP_ENABLED) {
       dbg("RX clap-enable " + formatCommandBytes(bytes));
+      if (cmd === CMD.GET_CLAP_ENABLED) customOnClapReply(bytes[1]);
     } else {
       dbg("RX unknown " + formatCommandBytes(bytes));
     }
@@ -1525,12 +1599,13 @@ function initUi() {
   function startSensorPolling() {
     stopSensorPolling();
     if (!state.connected || !isAppMode(state.chosenMode)) return;
-    send(CMD.GET_WEIGHT);
+    if (!cm.active) send(CMD.GET_WEIGHT);
     state.statusTimer = setInterval(() => {
       if (state.connected && isAppMode(state.chosenMode)) send(CMD.GET_STATUS);
     }, state.statusMs || 5000);
     state.weightTimer = setInterval(() => {
-      if (state.connected && isAppMode(state.chosenMode)) send(CMD.GET_WEIGHT);
+      // weight polling pauses while a custom mode runs (keeps the write queue short)
+      if (state.connected && isAppMode(state.chosenMode) && !cm.active) send(CMD.GET_WEIGHT);
     }, 1000);
   }
 
@@ -1995,10 +2070,7 @@ function initUi() {
   }
 
   // ===================== v7 custom modes =====================
-  const TS = () => {
-    const s = (typeof window !== "undefined" && Number(window.__MIP_TIME_SCALE)) || 1;
-    return s > 0 ? s : 1;
-  };
+  const TS = () => timeScaleFrom(typeof window !== "undefined" ? window : null);
   const nowStr = () => new Date().toLocaleTimeString();
   const cmCap = () => clampSpeedCap(cm.cap);
   const alive = (gen) => cm.gen === gen && !!cm.active;
@@ -2026,14 +2098,19 @@ function initUi() {
       let done = false;
       let t = null;
       const fin = () => { if (done) return; done = true; clearTimeout(t); cm.wakers.delete(fin); resolve(); };
-      t = setTimeout(fin, Math.max(0, ms / TS()));
+      const d = Number(ms) / TS();
+      t = setTimeout(fin, isFinite(d) ? Math.max(0, d) : 0);
       cm.wakers.add(fin);
     });
   }
 
   function cmDriveTick() {
     if (!cm.active || !state.connected || !isAppMode(state.chosenMode)) { cancelMotion(); return; }
-    if (state.queued > 6) return; // keep the write queue from backing up
+    if (state.queued > 6) { // keep the write queue from backing up
+      cm.skipLog++;
+      if (cm.skipLog === 1 || cm.skipLog % 20 === 0) dbg("Write queue is backed up (" + state.queued + " pending, slow BLE writes); skipping a drive packet (" + cm.skipLog + " skipped)");
+      return;
+    }
     const cap = cmCap();
     const pkt = encodeContinuousDrive(scaleSpeed(cm.mo.vec[0], cap), scaleSpeed(cm.mo.vec[1], cap), false);
     send(pkt[0], pkt[1], pkt[2]);
@@ -2119,8 +2196,16 @@ function initUi() {
     cm.msgs[id] = text;
     const el = $("cmSt_" + id);
     if (el) el.textContent = text;
-    if (cm.active === id) cm.lastMsg = CUSTOM_MODES[id].label + ": " + text;
+    if (cm.active === id) cm.lastMsg = modeLabel(id) + ": " + text;
     updateCustomUi();
+  }
+
+  function modeLabel(id) { return id === "test" ? "Test move" : (CUSTOM_MODES[id] ? CUSTOM_MODES[id].label : String(id)); }
+
+  function whyDisabled() {
+    if (!state.connected) return "Start is disabled: not connected to the robot.";
+    if (!isAppMode(state.chosenMode)) return "Start is disabled: robot is in " + (GAME_MODES[state.chosenMode] || "a firmware") + " mode. Set mode → App first.";
+    return "";
   }
 
   function updateCustomUi() {
@@ -2144,8 +2229,15 @@ function initUi() {
     $("rtRecBtn").disabled = !can || (!!cm.active && !cm.recording);
     $("rtRecBtn").textContent = cm.recording ? "Record: ON" : "Record: off";
     $("rtRecBtn").classList.toggle("active", cm.recording);
+    $("cmTestMoveBtn").disabled = !can || !!cm.active;
+    $("cmTestTurnBtn").disabled = !can || !!cm.active;
     $("cmStatus").textContent = cm.active ? cm.lastMsg : (cm.recording ? "Recording joystick drives as routine steps…" : cm.lastMsg);
-    $("cmBadge").textContent = cm.active ? "running: " + CUSTOM_MODES[cm.active].label : (cm.recording ? "recording" : "idle");
+    $("cmBadge").textContent = cm.active ? "running: " + modeLabel(cm.active) : (cm.recording ? "recording" : "idle");
+    const hint = $("cmHint");
+    if (hint) {
+      const why = cm.active ? "" : whyDisabled();
+      hint.textContent = why || cm.hint || "";
+    }
     const stickEl = $("stick");
     if (stickEl) stickEl.classList.toggle("disabled", !can || !!cm.active);
     for (const id of ["senseMode", "clapEnable"]) {
@@ -2155,26 +2247,55 @@ function initUi() {
   }
 
   // ---- start / stop / pause ----
+  /** Wait (up to ms) for the next 0x79 status reply; resolves true if one arrived. */
+  function waitForStatus(ms) {
+    const t0 = state.positionAt || 0;
+    return new Promise((resolve) => {
+      const started = Date.now();
+      const iv = setInterval(() => {
+        if ((state.positionAt || 0) > t0) { clearInterval(iv); resolve(true); }
+        else if (Date.now() - started >= ms) { clearInterval(iv); resolve(false); }
+      }, 25);
+    });
+  }
+
+  function notify(id, msg, warn) {
+    cm.lastMsg = msg;
+    cm.msgs[id] = msg;
+    const el = $("cmSt_" + id);
+    if (el) { el.textContent = msg; el.classList.toggle("cm-warn", !!warn); }
+    dbg((warn ? "Custom mode NOT started: " : "Custom mode: ") + modeLabel(id) + " - " + msg);
+    updateCustomUi();
+  }
+
   async function startCustom(id, opts) {
-    const spec = CUSTOM_MODES[id];
+    const spec = id === "test" ? TEST_SPEC : CUSTOM_MODES[id];
     if (!spec) return false;
-    if (cm.starting) { dbg("Custom mode start ignored: another start is in progress"); return false; }
-    const refuse = (msg) => {
-      cm.lastMsg = msg;
-      dbg("Custom mode " + id + " not started: " + msg);
-      updateCustomUi();
-      return false;
-    };
-    if (!state.connected) return refuse("not connected.");
-    if (!isAppMode(state.chosenMode)) return refuse("custom modes need App mode (0x76 0x01).");
-    if (state.position != null && state.position !== 0x02) {
-      return refuse("robot is not upright (" + (POSITIONS[state.position] || state.position) + "). Stand it up first.");
+    dbg("Start requested: " + modeLabel(id) + " (connected=" + state.connected + ", game mode=" + (GAME_MODES[state.chosenMode] || state.chosenMode) +
+      ", position=" + (state.position == null ? "unknown" : (POSITIONS[state.position] || state.position)) +
+      ", notifications=" + (state.notifyChar ? "on" : "OFF") + ", queued writes=" + state.queued + ")");
+    if (cm.starting) {
+      if (Date.now() - cm.startingAt > 4000) { dbg("Start lock was stuck for " + (Date.now() - cm.startingAt) + " ms; clearing it"); cm.starting = false; }
+      else { notify(id, "Another start is still in progress; try again in a moment.", true); return false; }
     }
-    if (cm.recording) await toggleRecord(false);
+    const refuse = (msg) => { notify(id, msg, true); return false; };
+    if (!state.connected) return refuse("not connected to the robot.");
+    if (!isAppMode(state.chosenMode)) return refuse("custom modes need App mode (0x76 0x01); robot is in " + (GAME_MODES[state.chosenMode] || state.chosenMode) + ". Use Set mode → App.");
     cm.starting = true;
+    cm.startingAt = Date.now();
     try {
+      if (cm.recording) await toggleRecord(false);
+      // orientation: ask for a fresh status; unknown or stale readings never block a start
+      const age = state.positionAt ? Date.now() - state.positionAt : null;
+      send(CMD.GET_STATUS);
+      await waitForStatus(700);
+      const ageNow = state.positionAt ? Date.now() - state.positionAt : null;
+      if (positionKnown(state.position, ageNow, TS()) && state.position !== 0x02) {
+        return refuse("robot is not upright (" + (POSITIONS[state.position] || state.position) + "). Stand it up, then press Start again.");
+      }
+      if (!positionKnown(state.position, ageNow, TS())) dbg("Orientation unknown or stale (age " + (age == null ? "n/a" : age + " ms") + "); starting anyway");
       const switching = !!cm.active;
-      if (switching) await stopCustom("switching to " + spec.label, { restore: false });
+      if (switching) await stopCustom("switching to " + modeLabel(id), { restore: false });
       stopDriveLoop();
       resetKnob();
       keys.clear();
@@ -2183,25 +2304,114 @@ function initUi() {
       cm.gen++;
       const gen = cm.gen;
       cm.radar = 1;
-      cm.lastMsg = spec.label + ": starting…";
-      dbg("Custom mode START: " + spec.label + (opts && opts.loop ? " (loop)" : "") + "; joystick drive loop stopped; previous sense mode " + cm.prevSense);
+      cm.hint = "";
+      cm.startedAt = Date.now();
+      cm.ev = { radar: 0, gesture: 0, clap: 0 };
+      cm.rx0 = state.rxCount;
+      cm.robotSense = null;
+      cm.robotClap = null;
+      cm.posBad = { n: 0, since: 0 };
+      cm.senseRetried = false;
+      cm.clapRetried = false;
+      cm.driveLog = { at: 0, n: 0 };
+      cm.lastMsg = modeLabel(id) + ": starting…";
+      const wantSense = spec.sense != null ? spec.sense : state.senseMode;
+      const sensing = [];
+      if (spec.sense === 0x04) sensing.push("radar (0x0C 0x04)");
+      if (spec.sense === 0x02) sensing.push("gesture (0x0C 0x02)");
+      if (spec.claps) sensing.push("claps (0x1E 0x01)");
+      dbg("Mode " + modeLabel(id) + " started" + (opts && opts.loop ? " (loop)" : "") + ". Sensing requested: " + (sensing.join(", ") || "none") +
+        ". Joystick drive loop stopped; speed cap " + Math.round(cmCap() * 100) + "%; previous sense mode " + cm.prevSense);
       state.statusMs = 2000; // faster status polling so a fall is noticed quickly
       startSensorPolling();
       updateCustomUi();
-      if (spec.sense != null && state.senseMode !== spec.sense) await setSenseMode(spec.sense);
-      if (spec.claps && !state.clapEnabled) await setClapEnabled(true);
-      if (!alive(gen)) return false;
-      send(CMD.GET_STATUS);
+      // Queue the setup writes (the queue keeps them in order, so there is no need to block on them).
+      // Always re-send: the page's idea of the sense mode can be stale after App-mode or reconnect resets.
+      if (spec.sense != null) { setSenseMode(spec.sense); cm.senseWanted = spec.sense; send(CMD.GET_RADAR_MODE); }
+      else cm.senseWanted = null;
+      if (spec.claps) { setClapEnabled(true); cm.clapWanted = true; send(CMD.GET_CLAP_ENABLED); }
+      else cm.clapWanted = null;
+      if (!state.notifyChar && (spec.sense != null || spec.claps)) {
+        dbg("WARNING: notifications are not active; radar / gesture / clap events cannot be received.");
+      }
+      cmTrack(setInterval(() => waitHintTick(gen), 1000));
+      cmTrack(setTimeout(() => { if (alive(gen)) send(CMD.GET_STATUS); }, 400));
       if (id === "guard") startGuard(gen);
       else if (id === "clap") startClap(gen);
       else if (id === "gesture") startGesture(gen);
       else if (id === "routine") runRoutine(gen, !!(opts && opts.loop));
       else if (id === "shy") runShyCurious(gen);
       else if (id === "patrol") runPatrol(gen);
+      else if (id === "test") runTest(gen, opts);
       return true;
+    } catch (err) {
+      dbg("Start failed with an exception: " + formatErrorLog(err));
+      cm.lastMsg = "Start failed: " + ((err && err.message) || err);
+      updateCustomUi();
+      return false;
     } finally {
       cm.starting = false;
     }
+  }
+
+  // Is the robot telling us anything? Show a visible hint if the sensing a mode needs is silent.
+  function waitHintTick(gen) {
+    if (!alive(gen)) return;
+    const id = cm.active;
+    const elapsed = Date.now() - cm.startedAt;
+    const need = id === "guard" || id === "shy" || id === "patrol" ? "radar" : id === "gesture" ? "gesture" : id === "clap" ? "clap" : null;
+    if (!need) { cm.hint = ""; return; }
+    if (cm.ev[need] > 0) { if (cm.hint) { cm.hint = ""; updateCustomUi(); } return; }
+    if (elapsed < 5000 / TS()) return;
+    const rx = state.rxCount - cm.rx0;
+    const sense = cm.robotSense == null ? "robot has not confirmed the radar/gesture mode" : "robot reports sense mode " + cm.robotSense;
+    const clapTxt = need === "clap" ? (cm.robotClap == null ? "; robot has not confirmed clap detection" : "; robot reports clap detection " + (cm.robotClap ? "ON" : "OFF")) : "";
+    const hintText = "Waiting for " + need + " events… none received in " + Math.round(elapsed * TS() / 1000) + " s. " +
+      (state.notifyChar ? (rx > 0 ? "The robot is talking (" + rx + " packets since start), " + sense + clapTxt + "." : "No data at all from the robot since start: notifications may not be working.") : "Notifications are NOT active.") +
+      (need === "radar" ? " Radar only reports when an object appears or leaves: hold a hand 10–30 cm in front." : need === "gesture" ? " Wave a hand close to the robot's face." : " Clap near the robot.");
+    if (cm.hint !== hintText) {
+      cm.hint = hintText;
+      dbg("HINT: " + hintText);
+      updateCustomUi();
+    }
+  }
+
+  const TEST_SPEC = { label: "Test move", sense: null, claps: false };
+
+  function waitForOdo(ms) {
+    const t0 = state.odoAt || 0;
+    return new Promise((resolve) => {
+      const started = Date.now();
+      const iv = setInterval(() => {
+        if ((state.odoAt || 0) > t0) { clearInterval(iv); resolve(state.odoCm); }
+        else if (Date.now() - started >= ms) { clearInterval(iv); resolve(null); }
+      }, 25);
+    });
+  }
+
+  async function runTest(gen, opts) {
+    const turn = !!(opts && opts.turn);
+    const out = $("cmTestOut");
+    const say = (m) => { if (out) out.textContent = m; setModeStatus("test", m); };
+    say((turn ? "Test turn" : "Test move") + ": reading the odometer first…");
+    send(CMD.READ_ODOMETER);
+    const before = await waitForOdo(900);
+    if (!alive(gen)) return;
+    const pkt = encodeContinuousDrive(turn ? 0 : scaleSpeed(1, cmCap()), turn ? scaleSpeed(1, cmCap()) : 0, false);
+    say((turn ? "Turning right ~90°" : "Driving forward 1 s") + " with " + formatCommandBytes(pkt) + " every 50 ms…");
+    if (turn) await turnBy(90); else await moveFor(1, 0, 1000);
+    if (!alive(gen)) return;
+    await send(CMD.STOP);
+    send(CMD.READ_ODOMETER);
+    const after = await waitForOdo(1200);
+    let verdict;
+    if (before == null || after == null) verdict = "Odometer gave no answer, so movement could not be confirmed. If the robot did not move, check the log for TX 0x78 lines.";
+    else if (after - before >= 1) verdict = "Odometer moved " + (after - before).toFixed(1) + " cm: the custom drive path works.";
+    else verdict = turn
+      ? "Odometer did not change (it may not count in-place turns). Did the robot turn? If not, raise Max speed or check the battery."
+      : "Odometer did not change: the robot did NOT move. Commands were sent (see TX 0x78 lines). Try a higher Max speed, a fresh battery, and confirm the joystick still drives.";
+    say((turn ? "Test turn done. " : "Test move done. ") + verdict + " (sent " + cm.driveLog.n + " drive packets)");
+    await stopCustom("test finished", { keepMsg: true });
   }
 
   /**
@@ -2220,11 +2430,14 @@ function initUi() {
     cancelMotion();
     cmClearTimers();
     const canWrite = o.writes !== false && state.connected && isAppMode(state.chosenMode);
-    dbg("Custom mode STOP: " + CUSTOM_MODES[id].label + " (" + reason + ")" + (canWrite ? "" : " [no writes]"));
-    cm.lastMsg = CUSTOM_MODES[id].label + " stopped: " + reason;
-    cm.msgs[id] = "Stopped: " + reason;
-    const stEl = $("cmSt_" + id);
-    if (stEl) stEl.textContent = "Stopped: " + reason;
+    dbg("Custom mode STOP: " + modeLabel(id) + " (" + reason + ")" + (canWrite ? "" : " [no writes]"));
+    if (!o.keepMsg) cm.lastMsg = modeLabel(id) + " stopped: " + reason;
+    if (!o.keepMsg) {
+      cm.msgs[id] = "Stopped: " + reason;
+      const stEl = $("cmSt_" + id);
+      if (stEl) { stEl.textContent = "Stopped: " + reason; stEl.classList.remove("cm-warn"); }
+    }
+    cm.hint = "";
     if (o.paused) pushEvent("Custom mode paused: " + reason);
     if (canWrite) {
       await send(CMD.STOP);
@@ -2263,6 +2476,7 @@ function initUi() {
       await send(CMD.PLAY_SOUND, 105, 0);
     }
     cm.lastMsg = "STOP ALL: everything stopped.";
+    cm.hint = "";
     updateCustomUi();
   }
 
@@ -2274,14 +2488,43 @@ function initUi() {
   // ---- inbound hooks (called from handleNotify) ----
   function customOnRadar(b) {
     cm.radar = b;
+    cm.ev.radar++;
+    dbg("Radar event " + (RADAR_RANGE[b] ? RADAR_RANGE[b].label : "0x" + b.toString(16)) + (cm.active ? " (mode " + modeLabel(cm.active) + ")" : " (no custom mode running)"));
     if (cm.active === "guard") guardCheck();
   }
   function customOnStatus(pos) {
     state.position = pos;
-    if (cm.active && pos !== 0x02) pauseCustom("fall / not upright (" + (POSITIONS[pos] || pos) + ")");
+    state.positionAt = Date.now();
+    if (pos === 0x02) { cm.posBad = { n: 0, since: 0 }; return; }
+    if (!cm.posBad.n) cm.posBad.since = Date.now();
+    cm.posBad.n++;
+    if (cm.active && shouldPauseForPosition(pos, cm.posBad.n, Date.now() - cm.posBad.since, TS())) {
+      pauseCustom("fall / not upright (" + (POSITIONS[pos] || pos) + ")");
+    } else if (cm.active) {
+      dbg("Status says " + (POSITIONS[pos] || pos) + "; waiting for a second reading before pausing");
+    }
+  }
+  function customOnSenseReply(v) {
+    cm.robotSense = v;
+    if (cm.active && cm.senseWanted != null && v !== cm.senseWanted && !cm.senseRetried) {
+      cm.senseRetried = true;
+      dbg("Robot reports sense mode " + v + " but " + cm.senseWanted + " was requested; re-sending 0x0C once");
+      setSenseMode(cm.senseWanted);
+      send(CMD.GET_RADAR_MODE);
+    }
+  }
+  function customOnClapReply(on) {
+    cm.robotClap = on === 1;
+    if (cm.active && cm.clapWanted && on !== 1 && !cm.clapRetried) {
+      cm.clapRetried = true;
+      dbg("Robot reports clap detection OFF but ON was requested; re-sending 0x1E 0x01 once");
+      setClapEnabled(true);
+      send(CMD.GET_CLAP_ENABLED);
+    }
   }
   function customOnGesture(code) {
-    if (cm.active !== "gesture") return;
+    cm.ev.gesture++;
+    if (cm.active !== "gesture") { dbg("Gesture event ignored (gesture driving is not running)"); return; }
     const act = GESTURE_ACTIONS[code];
     const name = GESTURES[code] || ("0x" + code.toString(16));
     $("cmGestureLast").textContent = name + " at " + nowStr() + " → " + (act || "ignored");
@@ -2289,7 +2532,8 @@ function initUi() {
     if (act) runAction(act);
   }
   function customOnClap(n) {
-    if (cm.active !== "clap") return;
+    cm.ev.clap++;
+    if (cm.active !== "clap") { dbg("Clap event " + n + " ignored (clap commands are not running)"); return; }
     const sel = $("clapAct" + n);
     const act = sel ? sel.value : "none";
     const label = (CLAP_ACTIONS.find((a) => a[0] === act) || [0, act])[1];
@@ -2352,15 +2596,18 @@ function initUi() {
     $("guardLog").innerHTML = "";
     let left = 5;
     setModeStatus("guard", "Arming in " + left + " s… stay clear");
-    cmTrack(setInterval(() => {
-      if (!alive(gen)) return;
+    const armTimer = setInterval(() => {
+      if (!alive(gen)) { clearInterval(armTimer); return; }
       left--;
       if (left > 0) { setModeStatus("guard", "Arming in " + left + " s… stay clear"); return; }
+      clearInterval(armTimer);
+      cm.timers.delete(armTimer);
       g.armed = true;
       setModeStatus("guard", "ARMED. Watching for anything within 30 cm.");
       dbg("Guard armed");
       guardCheck();
-    }, 1000 / TS()));
+    }, 1000 / TS());
+    cmTrack(armTimer);
     cmTrack(setInterval(guardCheck, 250));
   }
 
@@ -2711,11 +2958,13 @@ function initUi() {
     for (const id of ["guard", "clap", "gesture", "shy", "patrol"]) {
       $("cmBtn_" + id).addEventListener("click", () => {
         if (cm.active === id) stopCustom("stopped by user");
-        else startCustom(id);
+        else startCustom(id).catch((e) => notify(id, "Start failed: " + ((e && e.message) || e), true));
       });
     }
     $("rtPlayBtn").addEventListener("click", () => startCustom("routine", { loop: false }));
     $("rtLoopBtn").addEventListener("click", () => startCustom("routine", { loop: true }));
+    $("cmTestMoveBtn").addEventListener("click", () => startCustom("test", { turn: false }));
+    $("cmTestTurnBtn").addEventListener("click", () => startCustom("test", { turn: true }));
     $("rtStopBtn").addEventListener("click", () => { if (cm.active === "routine") stopCustom("stopped by user"); });
     $("cmStopAllBtn").addEventListener("click", stopAll);
     $("rtAddBtn").addEventListener("click", addStepFromForm);
@@ -2780,7 +3029,7 @@ function initUi() {
 
   if (typeof window !== "undefined") {
     window.__mipConnect = connect;
-    window.__mipCustomState = () => ({ active: cm.active, starting: cm.starting, radar: cm.radar, gen: cm.gen });
+    window.__mipCustomState = () => ({ active: cm.active, starting: cm.starting, radar: cm.radar, gen: cm.gen, queued: state.queued, hint: cm.hint, skipped: cm.skipLog });
     window.__mipSetGameMode = setGameModeFromUser;
   }
   $("connectBtn").addEventListener("click", () => connect({ acceptAll: false }));

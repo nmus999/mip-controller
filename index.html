@@ -149,6 +149,25 @@
     .toggles { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
     footer { color: var(--muted); font-size: .78rem; margin-top: 8px; }
     a { color: var(--accent); }
+    .ver {
+      display: inline-block;
+      font-size: .78rem;
+      font-weight: 700;
+      letter-spacing: .04em;
+      color: var(--muted);
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      padding: 2px 8px;
+      flex: 0 0 auto;
+    }
+    #debugLog {
+      white-space: pre-wrap;
+      font-size: 12px;
+      max-height: 220px;
+      overflow: auto;
+      margin: 6px 0 0;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
     @media (min-width: 820px) {
       .layout { display: grid; grid-template-columns: 1.1fr .9fr; gap: 12px; align-items: start; }
     }
@@ -165,16 +184,16 @@
 
   <section class="card">
     <div class="row" style="justify-content:space-between">
-      <div class="status"><span id="dot" class="dot"></span><div id="status">Disconnected</div></div>
+      <div class="status"><span id="dot" class="dot"></span><div id="status">Disconnected</div><span id="verOut" class="ver">v4</span></div>
       <div class="row">
         <button id="connectBtn" class="primary" type="button">Connect</button>
         <button id="scanAllBtn" class="ghost" type="button">Browse all devices</button>
+        <button id="reconnectBtn" class="ghost" type="button" disabled hidden>Reconnect</button>
         <button id="disconnectBtn" type="button" disabled>Disconnect</button>
       </div>
     </div>
   </section>
 
-  <section class="card"><div class="row" style="justify-content:space-between"><strong>Debug log</strong><span id="verOut" style="opacity:.6"></span></div><pre id="debugLog" style="white-space:pre-wrap;font-size:12px;max-height:160px;overflow:auto;margin:6px 0 0"></pre></section>
 
   <div class="layout">
     <section class="card">
@@ -273,6 +292,11 @@
     This page is not affiliated with WowWee. Keep the robot on a clear floor the first time you try it.
   </footer>
 
+  <section class="card" id="debugCard">
+    <div class="row" style="justify-content:space-between"><strong>Debug log</strong><span style="opacity:.6">scrolls newest first</span></div>
+    <pre id="debugLog"></pre>
+  </section>
+
 <script>
 window.onerror=function(m,src,line){try{var el=document.getElementById("debugLog");var t="EARLY JS error: "+m+" (line "+line+")";if(el){el.textContent=t+"\n"+el.textContent}else{window.__earlyErr=t}}catch(e){}};
 </script>
@@ -294,7 +318,7 @@ const UUID = {
   recvService: "0000ffe0" + BT_BASE,
   recvChar: "0000ffe4" + BT_BASE
 };
-const APP_VERSION = "v3";
+const APP_VERSION = "v4";
 function dbg(msg) {
   try {
     const el = document.getElementById("debugLog");
@@ -303,8 +327,144 @@ function dbg(msg) {
     console.log(line);
   } catch (_) {}
 }
-window.addEventListener("error", (e) => dbg("JS error: " + (e.message || e) + (e.lineno ? " (line " + e.lineno + ")" : "")));
-window.addEventListener("unhandledrejection", (e) => dbg("Promise error: " + (e.reason && e.reason.message ? e.reason.message : e.reason)));
+window.addEventListener("error", (e) => dbg("JS error: " + formatErrorLog(e.error || e.message || e) + (e.lineno ? " (line " + e.lineno + ")" : "")));
+window.addEventListener("unhandledrejection", (e) => dbg("Promise error: " + formatErrorLog(e.reason)));
+
+function ownProps(err) {
+  const o = {};
+  if (err !== null && typeof err === "object") {
+    for (const k of Object.getOwnPropertyNames(err)) {
+      try { o[k] = err[k]; } catch (_) { o[k] = "[unreadable]"; }
+    }
+  }
+  return o;
+}
+
+/** Robust dump of thrown values, including Bluefy's bare numbers (e.g. 2). */
+function describeError(err) {
+  let own = null;
+  try { own = JSON.stringify(ownProps(err)); } catch (e) { own = "[json failed: " + e + "]"; }
+  return {
+    typeof: typeof err,
+    string: String(err),
+    name: err && typeof err === "object" ? err.name : undefined,
+    message: err && typeof err === "object" ? err.message : undefined,
+    code: err && typeof err === "object" && err.code != null ? err.code : (typeof err === "number" ? err : undefined),
+    own: own
+  };
+}
+
+function formatErrorLog(err) {
+  const d = describeError(err);
+  return "typeof=" + d.typeof
+    + " String=" + d.string
+    + " name=" + d.name
+    + " message=" + d.message
+    + " code=" + d.code
+    + " props=" + d.own;
+}
+
+function isUserCancel(err) {
+  const name = err && err.name ? String(err.name) : "";
+  const msg = String((err && err.message) || err || "").toLowerCase();
+  if (name === "NotAllowedError" || name === "AbortError") return true;
+  if (name === "NotFoundError" && /cancel/.test(msg)) return true;
+  if (typeof err === "number" && err === 5) return true; // CoreBluetooth CBErrorOperationCancelled
+  return false;
+}
+
+/**
+ * Map Web Bluetooth / Bluefy failures to a short status line.
+ * context.filtered: the failed call used a name/service filter (not acceptAllDevices).
+ */
+function explainConnectError(err, context) {
+  context = context || {};
+  const name = err && err.name ? String(err.name) : "";
+  const msg = String((err && typeof err.message === "string" && err.message) ? err.message : (err != null ? err : ""));
+  const lower = msg.toLowerCase();
+  const code = (typeof err === "number") ? err : (err && err.code);
+  const browse = context.filtered ? " Try Browse all devices." : "";
+
+  if (isUserCancel(err)) {
+    return { status: "Connection cancelled.", kind: "warn", suggestBrowse: false, cancelled: true };
+  }
+  if (name === "SecurityError" || /secure context|must be.*secure|https/.test(lower) && /bluetooth/.test(lower)) {
+    return { status: "Web Bluetooth needs HTTPS or http://localhost (not a file:// page).", kind: "err", suggestBrowse: false, cancelled: false };
+  }
+  if (name === "NotFoundError" || /no .*device|not found|no device selected/.test(lower)) {
+    return { status: "No matching device. Try “Browse all devices”, then pick the MiP.", kind: "warn", suggestBrowse: true, cancelled: false };
+  }
+  if (name === "NetworkError" || /adapter not available|bluetooth.*(off|unavailable)|powered.?off|bt_off/.test(lower)) {
+    return { status: "Bluetooth looks off or unavailable. Turn Bluetooth on and try again.", kind: "err", suggestBrowse: false, cancelled: false };
+  }
+  if (name === "InvalidStateError" || /already in progress|already connected|gatt operation already|busy/.test(lower)) {
+    return { status: "Bluetooth is busy or already connected. Wait a moment, or disconnect another app and retry.", kind: "warn", suggestBrowse: false, cancelled: false };
+  }
+  if (name === "NotSupportedError") {
+    return { status: "This browser is missing a needed Bluetooth feature. Use Chrome on a computer or Bluefy on iPhone.", kind: "err", suggestBrowse: false, cancelled: false };
+  }
+  if (code === 2 || err === 2) {
+    return {
+      status: "Bluetooth error 2 (Bluefy often uses this for an invalid connection handle). Toggle Bluetooth, make sure no other app is using the robot, then retry." + browse,
+      kind: "err",
+      suggestBrowse: !!context.filtered,
+      cancelled: false
+    };
+  }
+  if (code === 6 || err === 6) {
+    return { status: "Bluetooth timed out. Move closer to the robot and try again." + browse, kind: "err", suggestBrowse: !!context.filtered, cancelled: false };
+  }
+  if (code === 7 || err === 7) {
+    return { status: "The robot disconnected. Turn it on, then tap Reconnect or Connect." + browse, kind: "warn", suggestBrowse: !!context.filtered, cancelled: false };
+  }
+  if (code === 10 || err === 10) {
+    return { status: "Bluetooth connection failed. Toggle Bluetooth and try again." + browse, kind: "err", suggestBrowse: !!context.filtered, cancelled: false };
+  }
+  const readable = (err && typeof err === "object" && err.message) ? err.message
+    : (typeof err === "number" ? ("Bluetooth error " + err) : String(err));
+  return {
+    status: "Connect failed: " + readable + (context.filtered && !isUserCancel(err) ? " Try Browse all devices." : ""),
+    kind: "err",
+    suggestBrowse: !!context.filtered,
+    cancelled: false
+  };
+}
+
+function describeBluetoothSync() {
+  try {
+    if (typeof navigator === "undefined") return "navigator missing";
+    const hasKey = "bluetooth" in navigator;
+    let bt, access = "ok";
+    try { bt = navigator.bluetooth; } catch (e) { access = "threw " + formatErrorLog(e); }
+    return "inNavigator=" + hasKey
+      + " type=" + typeof bt
+      + " truthy=" + !!bt
+      + (access !== "ok" ? " access=" + access : "");
+  } catch (e) {
+    return "describe threw: " + formatErrorLog(e);
+  }
+}
+
+async function logBluetoothApi() {
+  dbg("Page ready " + APP_VERSION + ". Bluetooth API: " + describeBluetoothSync());
+  try {
+    dbg("userAgent: " + (typeof navigator !== "undefined" ? navigator.userAgent : "n/a"));
+  } catch (e) {
+    dbg("userAgent error: " + formatErrorLog(e));
+  }
+  const bt = typeof navigator !== "undefined" ? navigator.bluetooth : null;
+  if (bt && typeof bt.getAvailability === "function") {
+    try {
+      const avail = await bt.getAvailability();
+      dbg("getAvailability: " + avail);
+    } catch (e) {
+      dbg("getAvailability error: " + formatErrorLog(e));
+    }
+  } else {
+    dbg("getAvailability: not supported");
+  }
+}
+
 
 // Opcodes from WowWeeLabs/MiP-BLE-Protocol/MiP-Protocol.md only.
 const CMD = {
@@ -529,9 +689,27 @@ function hexColorToRgb(hex) {
   return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
 }
 
+function buildRequestDeviceOptions(acceptAll) {
+  const optionalServices = [UUID.sendService, UUID.recvService];
+  if (acceptAll) return { acceptAllDevices: true, optionalServices };
+  return {
+    filters: [
+      { namePrefix: "WowWee-" },
+      { namePrefix: "WowWee" },
+      { namePrefix: "MIP" },
+      { namePrefix: "MiP" },
+      { namePrefix: "Coder" },
+      { services: [UUID.advertised] }
+    ],
+    optionalServices
+  };
+}
+
 const MipProtocol = {
-  UUID, CMD, POSITIONS, GAME_MODES, SOUNDS, DRIVE_INTERVAL_MS, DEADZONE,
-  encodeContinuousDrive, parseNotify, batteryVolts, hexColorToRgb
+  UUID, CMD, POSITIONS, GAME_MODES, SOUNDS, DRIVE_INTERVAL_MS, DEADZONE, APP_VERSION,
+  encodeContinuousDrive, parseNotify, batteryVolts, hexColorToRgb,
+  describeError, formatErrorLog, explainConnectError, isUserCancel, describeBluetoothSync,
+  buildRequestDeviceOptions
 };
 if (typeof globalThis !== "undefined") globalThis.MipProtocol = MipProtocol;
 
@@ -551,22 +729,37 @@ function initUi() {
 
   const state = {
     device: null,
+    knownDevice: null,
     server: null,
     writeChar: null,
     notifyChar: null,
     connected: false,
+    connecting: false,
     driving: false,
     forward: 0,
     turn: 0,
     crazy: false,
     driveTimer: null,
     statusTimer: null,
-    pointerId: null
+    pointerId: null,
+    writeChain: Promise.resolve(),
+    userDisconnect: false,
+    autoRetries: 0,
+    autoRetryTimer: null
   };
 
   function setStatus(text, kind) {
     $("status").textContent = text;
     $("dot").className = "dot" + (kind ? " " + kind : "");
+  }
+
+  function updateConnectButtons() {
+    const busy = state.connecting || state.connected;
+    $("connectBtn").disabled = busy;
+    $("scanAllBtn").disabled = busy;
+    const canReconnect = !busy && !!state.knownDevice;
+    $("reconnectBtn").hidden = !state.knownDevice;
+    $("reconnectBtn").disabled = !canReconnect;
   }
 
   function setConnected(on) {
@@ -577,24 +770,33 @@ function initUi() {
       "volume","sound","playBtn","stopSoundBtn","mode","modeBtn"
     ];
     for (const id of ids) $(id).disabled = !on;
-    $("connectBtn").disabled = on;
-    $("scanAllBtn").disabled = on;
+    updateConnectButtons();
+  }
+
+  function enqueueWrite(task) {
+    const run = state.writeChain.then(task, task);
+    state.writeChain = run.catch(() => {});
+    return run;
   }
 
   async function writeBytes(bytes) {
-    if (!state.writeChar) throw new Error("Not connected");
-    const buf = new Uint8Array(bytes);
-    if (state.writeChar.properties.writeWithoutResponse && state.writeChar.writeValueWithoutResponse) {
-      return state.writeChar.writeValueWithoutResponse(buf);
-    }
-    return state.writeChar.writeValue(buf);
+    return enqueueWrite(async () => {
+      if (!state.writeChar) throw new Error("Not connected");
+      const buf = new Uint8Array(bytes);
+      const props = state.writeChar.properties || {};
+      const canWoR = !!props.writeWithoutResponse && typeof state.writeChar.writeValueWithoutResponse === "function";
+      if (canWoR) return state.writeChar.writeValueWithoutResponse(buf);
+      return state.writeChar.writeValue(buf);
+    });
   }
 
   async function send(...bytes) {
     try {
       await writeBytes(bytes);
     } catch (err) {
-      setStatus("Write failed: " + err.message, "err");
+      dbg("Write failed: " + formatErrorLog(err));
+      const text = (err && err.message) ? err.message : String(err);
+      setStatus("Write failed: " + text, "err");
     }
   }
 
@@ -731,108 +933,186 @@ function initUi() {
     if (state.connected) applyKeys();
   });
 
-  async function connect(acceptAll) {
-    dbg("Connect tapped (" + (acceptAll ? "all devices" : "filtered") + ")");
-    if (!navigator.bluetooth) {
-      setStatus("Web Bluetooth unavailable. Use Chrome or Bluefy.", "err");
+  function bindDisconnect(device) {
+    if (!device || device.__mipDisconnectBound) return;
+    device.addEventListener("gattserverdisconnected", onDisconnected);
+    device.__mipDisconnectBound = true;
+  }
+
+  async function openGatt(device) {
+    setStatus("Connecting to " + (device.name || "MiP") + "…", "warn");
+    bindDisconnect(device);
+    const server = await device.gatt.connect();
+    dbg("GATT connected");
+    const sendService = await server.getPrimaryService(UUID.sendService);
+    const writeChar = await sendService.getCharacteristic(UUID.sendChar);
+    let notifyChar = null;
+    try {
+      const recvService = await server.getPrimaryService(UUID.recvService);
+      notifyChar = await recvService.getCharacteristic(UUID.recvChar);
+      notifyChar.addEventListener("characteristicvaluechanged", handleNotify);
+      await notifyChar.startNotifications();
+    } catch (notifyErr) {
+      dbg("Notifications unavailable: " + formatErrorLog(notifyErr));
+    }
+    state.device = device;
+    state.knownDevice = device;
+    state.server = server;
+    state.writeChar = writeChar;
+    state.notifyChar = notifyChar;
+    state.autoRetries = 0;
+    setConnected(true);
+    setStatus("Connected to " + (device.name || "MiP"), "ok");
+    // App mode cancels gesture/radar so the joystick can drive (MiP-Protocol.md 0x76 / 0x01).
+    await send(CMD.SET_GAME_MODE, 0x01);
+    await send(CMD.GET_STATUS);
+    await send(CMD.GET_VOLUME);
+    await send(CMD.GET_GAME_MODE);
+    await send(CMD.GET_SOFTWARE);
+    await send(CMD.GET_CHEST_LED);
+    if (state.statusTimer) clearInterval(state.statusTimer);
+    state.statusTimer = setInterval(() => {
+      if (state.connected) send(CMD.GET_STATUS);
+    }, 10000);
+  }
+
+  function scheduleAutoRetry() {
+    if (state.userDisconnect || state.connected || state.connecting) return;
+    if (!state.knownDevice) return;
+    if (state.autoRetries >= 2) {
+      setStatus("Connection lost. Tap Reconnect to try again.", "warn");
       return;
     }
-    setStatus("Choose your MiP in the browser prompt…", "warn");
-    const optionalServices = [UUID.sendService, UUID.recvService];
-    const options = acceptAll
-      ? { acceptAllDevices: true, optionalServices }
-      : {
-          filters: [
-            { namePrefix: "WowWee-" },
-            { namePrefix: "WowWee" },
-            { namePrefix: "MIP" },
-            { namePrefix: "MiP" },
-            { namePrefix: "Coder" },
-            { services: [UUID.advertised] }
-          ],
-          optionalServices
-        };
-    let device;
-    try {
-      dbg("Calling requestDevice…");
-      device = await navigator.bluetooth.requestDevice(options);
-      dbg("Picked: " + (device && device.name));
-    } catch (err) {
-      dbg("requestDevice error: " + (err && err.name) + " " + (err && err.message));
-      if (err && err.name === "NotFoundError") {
-        setStatus("No matching device. Try “Browse all devices”, then pick the MiP.", "warn");
-      } else if (err && err.name === "SecurityError") {
-        setStatus("Web Bluetooth needs HTTPS or http://localhost (not a file:// page).", "err");
-      } else if (err && err.name === "NotAllowedError") {
-        setStatus("Connection cancelled.", "warn");
-      } else {
-        setStatus("Connect failed: " + (err && err.message ? err.message : err), "err");
-      }
+    state.autoRetries += 1;
+    const delay = 500 * state.autoRetries;
+    dbg("Auto-retry " + state.autoRetries + " of 2 in " + delay + "ms");
+    setStatus("Connection lost. Reconnecting in " + delay + " ms…", "warn");
+    if (state.autoRetryTimer) clearTimeout(state.autoRetryTimer);
+    state.autoRetryTimer = setTimeout(() => {
+      state.autoRetryTimer = null;
+      if (state.userDisconnect || state.connected || state.connecting) return;
+      connect({ acceptAll: false, reuseOnly: true, fromAutoRetry: true });
+    }, delay);
+  }
+
+  async function connect(opts) {
+    const acceptAll = !!(opts && opts.acceptAll);
+    const reuseOnly = !!(opts && opts.reuseOnly);
+    const fromAutoRetry = !!(opts && opts.fromAutoRetry);
+    dbg("Connect tapped (" + (reuseOnly ? "reuse known device" : (acceptAll ? "all devices" : "filtered")) + ")");
+    if (state.connecting) {
+      dbg("Connect ignored: already connecting");
+      return;
+    }
+    if (state.connected && state.device && state.device.gatt && state.device.gatt.connected) {
+      setStatus("Already connected to " + (state.device.name || "MiP"), "ok");
+      return;
+    }
+    if (!navigator.bluetooth && !reuseOnly) {
+      setStatus("Web Bluetooth unavailable. Use Chrome or Bluefy.", "err");
+      dbg("Bluetooth API missing. " + describeBluetoothSync());
       return;
     }
 
+    state.connecting = true;
+    if (!fromAutoRetry) {
+      state.userDisconnect = false;
+      if (state.autoRetryTimer) { clearTimeout(state.autoRetryTimer); state.autoRetryTimer = null; }
+    }
+    updateConnectButtons();
+
     try {
-      setStatus("Connecting to " + (device.name || "MiP") + "…", "warn");
-      device.addEventListener("gattserverdisconnected", onDisconnected);
-      const server = await device.gatt.connect();
-      dbg("GATT connected");
-      const sendService = await server.getPrimaryService(UUID.sendService);
-      const writeChar = await sendService.getCharacteristic(UUID.sendChar);
-      let notifyChar = null;
-      try {
-        const recvService = await server.getPrimaryService(UUID.recvService);
-        notifyChar = await recvService.getCharacteristic(UUID.recvChar);
-        notifyChar.addEventListener("characteristicvaluechanged", handleNotify);
-        await notifyChar.startNotifications();
-      } catch (notifyErr) {
-        console.warn("Notifications unavailable", notifyErr);
+      // Prefer a direct gatt.connect() on a remembered device before opening the picker.
+      const known = state.knownDevice || state.device;
+      if (known && known.gatt) {
+        try {
+          dbg("Trying known device.gatt.connect() before requestDevice");
+          await openGatt(known);
+          return;
+        } catch (reuseErr) {
+          dbg("Known-device connect failed: " + formatErrorLog(reuseErr));
+          if (reuseOnly) {
+            const explained = explainConnectError(reuseErr, { filtered: false });
+            setStatus(explained.status, explained.kind);
+            if (fromAutoRetry) scheduleAutoRetry();
+            return;
+          }
+        }
       }
-      state.device = device;
-      state.server = server;
-      state.writeChar = writeChar;
-      state.notifyChar = notifyChar;
-      setConnected(true);
-      setStatus("Connected to " + (device.name || "MiP"), "ok");
-      // App mode cancels gesture/radar so the joystick can drive (MiP-Protocol.md 0x76 / 0x01).
-      await send(CMD.SET_GAME_MODE, 0x01);
-      await send(CMD.GET_STATUS);
-      await send(CMD.GET_VOLUME);
-      await send(CMD.GET_GAME_MODE);
-      await send(CMD.GET_SOFTWARE);
-      await send(CMD.GET_CHEST_LED);
-      if (state.statusTimer) clearInterval(state.statusTimer);
-      state.statusTimer = setInterval(() => {
-        if (state.connected) send(CMD.GET_STATUS);
-      }, 10000);
-    } catch (err) {
-      dbg("Setup error: " + (err && err.name) + " " + (err && err.message));
-      setStatus("Connected, but setup failed: " + (err && err.message ? err.message : err), "err");
+      if (reuseOnly) {
+        setStatus("No remembered device to reconnect. Tap Connect.", "warn");
+        return;
+      }
+
+      setStatus("Choose your MiP in the browser prompt…", "warn");
+      const options = buildRequestDeviceOptions(acceptAll);
+      dbg("requestDevice optionalServices=" + JSON.stringify(options.optionalServices) + " acceptAll=" + !!options.acceptAllDevices);
+      let device;
+      try {
+        dbg("Calling requestDevice…");
+        device = await navigator.bluetooth.requestDevice(options);
+        dbg("Picked: " + (device && device.name));
+      } catch (err) {
+        dbg("requestDevice error: " + formatErrorLog(err));
+        const explained = explainConnectError(err, { filtered: !acceptAll });
+        setStatus(explained.status, explained.kind);
+        return;
+      }
+      try {
+        await openGatt(device);
+      } catch (err) {
+        dbg("Setup error: " + formatErrorLog(err));
+        const explained = explainConnectError(err, { filtered: !acceptAll });
+        setStatus("Connected, but setup failed: " + explained.status, "err");
+      }
+    } finally {
+      state.connecting = false;
+      updateConnectButtons();
     }
   }
 
   function onDisconnected() {
+    dbg("gattserverdisconnected");
     stopDriveLoop();
     if (state.statusTimer) { clearInterval(state.statusTimer); state.statusTimer = null; }
-    state.device = null;
     state.server = null;
     state.writeChar = null;
     state.notifyChar = null;
-    setConnected(false);
-    setStatus("Disconnected", "");
+    state.connected = false;
+    state.connecting = false;
+    updateConnectButtons();
+    const ids = [
+      "disconnectBtn","stopBtn","crazyBtn","getUpBtn","fallBtn","statusBtn","sleepBtn",
+      "chestColor","applyChestBtn","flashChestBtn","chestOffBtn","headLed",
+      "volume","sound","playBtn","stopSoundBtn","mode","modeBtn"
+    ];
+    for (const id of ids) { const el = $(id); if (el) el.disabled = true; }
+    resetKnob();
+    if (state.userDisconnect) {
+      setStatus("Disconnected", "");
+      return;
+    }
+    scheduleAutoRetry();
   }
 
   async function disconnect() {
+    state.userDisconnect = true;
+    if (state.autoRetryTimer) { clearTimeout(state.autoRetryTimer); state.autoRetryTimer = null; }
     await stopRobot();
     try {
       if (state.device && state.device.gatt && state.device.gatt.connected) {
         state.device.gatt.disconnect();
       }
-    } catch (_) {}
+    } catch (err) {
+      dbg("Disconnect error: " + formatErrorLog(err));
+    }
     onDisconnected();
   }
 
-  $("connectBtn").addEventListener("click", () => connect(false));
-  $("scanAllBtn").addEventListener("click", () => connect(true));
+  if (typeof window !== "undefined") window.__mipConnect = connect;
+  $("connectBtn").addEventListener("click", () => connect({ acceptAll: false }));
+  $("scanAllBtn").addEventListener("click", () => connect({ acceptAll: true }));
+  $("reconnectBtn").addEventListener("click", () => connect({ reuseOnly: true }));
   $("disconnectBtn").addEventListener("click", disconnect);
   $("stopBtn").addEventListener("click", stopRobot);
   $("crazyBtn").addEventListener("click", () => {
@@ -887,6 +1167,7 @@ function initUi() {
   if (!bleOk) {
     $("connectBtn").disabled = true;
     $("scanAllBtn").disabled = true;
+    $("reconnectBtn").disabled = true;
   }
 }
 
@@ -895,9 +1176,9 @@ function safeInit() {
     initUi();
     const v = document.getElementById("verOut"); if (v) v.textContent = APP_VERSION;
     if (window.__earlyErr) dbg(window.__earlyErr);
-    dbg("Page ready " + APP_VERSION + ". Bluetooth API: " + (navigator.bluetooth ? "yes" : "NO"));
+    logBluetoothApi();
   } catch (err) {
-    dbg("Startup error: " + (err && err.message ? err.message : err));
+    dbg("Startup error: " + formatErrorLog(err));
   }
 }
 if (typeof document !== "undefined") {

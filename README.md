@@ -4,6 +4,20 @@ A single-page controller for Nathan’s WowWee CoderMIP (same BLE protocol as th
 
 This is an unofficial page. It is not affiliated with WowWee.
 
+Live page: <https://nmus999.github.io/mip-controller/>  
+Current app version: **v4**. Cache-bust: <https://nmus999.github.io/mip-controller/?v=4>
+
+## v4 notes
+
+- Debug log is at the **bottom** of the page. The version badge stays next to the status line at the top.
+- Connect errors are logged in full (`typeof`, `String(e)`, `name`, `message`, `code`, own properties). Bluefy sometimes rejects `requestDevice` with a bare number such as `2` instead of an Error; the status line now shows a readable hint instead of “Connect failed: 2”.
+- Startup log reports whether `navigator.bluetooth` exists, `getAvailability()` when the browser supports it, and the userAgent.
+- If a device was already chosen, Connect / Reconnect calls `device.gatt.connect()` before opening the picker again. Unexpected disconnects stop the drive loop, offer a one-tap Reconnect button, and auto-retry up to twice with backoff.
+- GATT writes are queued so they never overlap. The 50 ms drive loop prefers `writeValueWithoutResponse` when the characteristic allows it.
+- After a filtered `requestDevice` failure that was not a user cancel, the page suggests **Browse all devices**. Both connect modes request optional services FFE5 and FFE0.
+- Tests: `node check.mjs` (protocol + error mapping) and `node harness.mjs` (headless Chrome with a mocked `navigator.bluetooth`).
+
+
 ## Files
 
 - `index.html` — the whole app (inline CSS and JavaScript, no build step)

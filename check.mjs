@@ -32,7 +32,7 @@ function same(a, b, msg) {
   assert(JSON.stringify(a) === JSON.stringify(b), msg + " got " + JSON.stringify(a) + " expected " + JSON.stringify(b));
 }
 
-assert(P.APP_VERSION === "v6", "APP_VERSION v6");
+assert(P.APP_VERSION === "v7", "APP_VERSION v7");
 assert(P.UUID.sendService.includes("ffe5"), "send service");
 assert(P.UUID.sendChar.includes("ffe9"), "send char");
 assert(P.UUID.recvService.includes("ffe0"), "recv service");
@@ -151,7 +151,89 @@ for (const id of requiredIds) {
   assert(html.includes('id="' + id + '"'), "missing #" + id);
 }
 
-console.log("ok: syntax, v6, UUIDs, drive encoding, notify parse, sensors, error mapping, markup");
+
+// ---- v7 custom modes ----
+assert(Object.keys(P.CUSTOM_MODES).join() === "guard,clap,gesture,routine,shy,patrol", "six custom modes");
+assert(P.CUSTOM_MODES.guard.sense === 0x04 && P.CUSTOM_MODES.shy.sense === 0x04 && P.CUSTOM_MODES.patrol.sense === 0x04, "radar modes");
+assert(P.CUSTOM_MODES.gesture.sense === 0x02, "gesture mode sense 0x02");
+assert(P.CUSTOM_MODES.clap.claps === true, "clap mode needs claps");
+assert(P.SPEED_CAP_DEFAULT === 0.5, "default speed cap is moderate");
+assert(P.clampSpeedCap(5) === 1 && P.clampSpeedCap(-1) === 0.1 && P.clampSpeedCap("x") === 0.5, "clampSpeedCap");
+assert(P.scaleSpeed(0, 0.5) === 0, "scaleSpeed zero");
+assert(P.scaleSpeed(1, 0.5) === 0.5 && P.scaleSpeed(-1, 0.5) === -0.5, "scaleSpeed cap");
+assert(P.scaleSpeed(0.01, 0.5) > P.DEADZONE, "scaleSpeed clears the dead zone");
+assert(Math.abs(P.scaleSpeed(5, 0.3)) <= 0.3, "scaleSpeed never exceeds cap");
+const capFwd = P.encodeContinuousDrive(P.scaleSpeed(1, 0.5), 0, false);
+assert(capFwd[1] > 0 && capFwd[1] <= 0x11, "50% cap keeps forward band low: 0x" + capFwd[1].toString(16));
+const capFull = P.encodeContinuousDrive(P.scaleSpeed(1, 1), 0, false);
+assert(capFull[1] === 0x20, "100% cap = official max 0x20");
+assert(P.encodeContinuousDrive(P.scaleSpeed(1, 0.5), 0, false)[1] < P.encodeContinuousDrive(P.scaleSpeed(1, 1), 0, false)[1], "cap reduces speed");
+assert(P.turnDurationMs(90, 800, 0.5) === 800, "90 deg at calibration speed");
+assert(P.turnDurationMs(180, 800, 0.5) === 1600, "180 deg doubles");
+assert(P.turnDurationMs(90, 800, 1) === 400, "faster cap shortens turns");
+
+same(P.normalizeStep({ type: "forward", value: "2.34" }), { type: "forward", value: 2.3 }, "forward step rounds");
+same(P.normalizeStep({ type: "forward", value: 99 }), { type: "forward", value: 5 }, "forward step clamps");
+same(P.normalizeStep({ type: "left", value: 92 }), { type: "left", value: 90 }, "turn rounds to 5");
+same(P.normalizeStep({ type: "sound", value: 29 }), { type: "sound", value: 29 }, "sound step");
+assert(P.normalizeStep({ type: "sound", value: 400 }) === null, "bad sound rejected");
+same(P.normalizeStep({ type: "chest", value: "#FF0000" }), { type: "chest", value: "#ff0000" }, "chest step");
+assert(P.normalizeStep({ type: "chest", value: "red" }) === null, "bad color rejected");
+same(P.normalizeStep({ type: "head", value: "1,0,2,3" }), { type: "head", value: [1, 0, 2, 3] }, "head step");
+assert(P.normalizeStep({ type: "head", value: "1,0,2,9" }) === null, "bad head rejected");
+assert(P.normalizeStep({ type: "teleport", value: 1 }) === null, "unknown step type rejected");
+assert(P.describeStep({ type: "forward", value: 1 }) === "Forward 1s", P.describeStep({ type: "forward", value: 1 }));
+assert(/Sound 29/.test(P.describeStep({ type: "sound", value: 29 })), "describe sound");
+
+const steps = [
+  { type: "forward", value: 1 }, { type: "right", value: 90 }, { type: "sound", value: 29 },
+  { type: "chest", value: "#00ff00" }, { type: "head", value: [1, 1, 1, 1] }, { type: "wait", value: 0.5 }, { type: "spin", value: 360 }
+];
+const json = P.routineToJson("demo", steps);
+const back = P.parseRoutineJson(json);
+assert(back.name === "demo", "routine name round trip");
+same(back.steps, steps, "routine JSON round trip");
+same(P.parseRoutineJson(JSON.stringify([{ type: "back", value: 1 }])).steps, [{ type: "back", value: 1 }], "bare array import");
+for (const bad of ["not json", "{}", "[]", JSON.stringify({ steps: [{ type: "nope" }] }), JSON.stringify(new Array(201).fill({ type: "wait", value: 1 }))]) {
+  let threw = false;
+  try { P.parseRoutineJson(bad); } catch (_) { threw = true; }
+  assert(threw, "parseRoutineJson should reject: " + bad.slice(0, 40));
+}
+
+assert(P.classifyDrive(0, 0) === null && P.classifyDrive(0.05, 0.05) === null, "idle drive");
+assert(P.classifyDrive(1, 0.2) === "forward" && P.classifyDrive(-1, 0.2) === "back", "forward/back classify");
+assert(P.classifyDrive(0.1, 1) === "right" && P.classifyDrive(0.1, -1) === "left", "turn classify");
+same(P.recordedStep("forward", 1530, 800, 0.5), { type: "forward", value: 1.5 }, "recorded forward");
+same(P.recordedStep("right", 800, 800, 0.5), { type: "right", value: 90 }, "recorded 90 right");
+same(P.recordedStep("left", 1600, 800, 0.5), { type: "left", value: 180 }, "recorded 180 left");
+assert(P.recordedStep(null, 100, 800, 0.5) === null, "no step for idle");
+
+for (const n of [2, 3, 4, 5]) assert(P.CLAP_DEFAULTS[n], "clap default for " + n);
+assert(P.CLAP_DEFAULTS[2] === "spin" && P.CLAP_DEFAULTS[4] === "forward", "clap defaults");
+const clapIds = P.CLAP_ACTIONS.map((a) => a[0]);
+for (const n of [2, 3, 4, 5]) assert(clapIds.includes(P.CLAP_DEFAULTS[n]), "default action exists");
+assert(P.GESTURE_ACTIONS[0x0A] === "left" && P.GESTURE_ACTIONS[0x0B] === "right" && P.GESTURE_ACTIONS[0x0E] === "stop" && P.GESTURE_ACTIONS[0x0F] === "forward" && P.GESTURE_ACTIONS[0x10] === "back", "gesture actions");
+assert(P.GESTURE_ACTIONS[0x0C] && P.GESTURE_ACTIONS[0x0D], "center sweeps map to spins");
+
+const sq = P.patrolSegments("square", () => 0.5);
+assert(sq.filter((s) => s.kind === "turn").length === 4 && sq.every((s) => s.kind === "fwd" || s.deg === 90), "square pattern");
+const bf = P.patrolSegments("back_forth", () => 0.5);
+assert(bf.filter((s) => s.kind === "turn" && s.deg === 180).length === 2, "back and forth pattern");
+const f8 = P.patrolSegments("figure8", () => 0.5);
+assert(f8.some((s) => s.dir === 1) && f8.some((s) => s.dir === -1), "figure 8 turns both ways");
+assert(f8.filter((s) => s.kind === "turn").reduce((a, s) => a + s.dir * s.deg, 0) === 0, "figure 8 nets to zero heading");
+const wd = P.patrolSegments("wander", () => 0.3);
+assert(wd.length === 2 && wd[0].kind === "turn" && wd[1].kind === "fwd", "wander leg");
+assert(P.PATROL_PATTERNS.length === 4, "four patrol patterns");
+
+// markup: custom modes above the sensor panel, debug log still last
+const cmAt = html.indexOf('id="cmCard"');
+assert(cmAt > footerAt && cmAt < sensorAt && sensorAt < debugAt, "custom modes sit above the sensor panel and the debug log");
+for (const id of ["cmStopAllBtn","cmStatus","cmSpeed","cmBtn_guard","cmBtn_clap","cmBtn_gesture","cmBtn_shy","cmBtn_patrol","rtPlayBtn","rtLoopBtn","rtStopBtn","rtRecBtn","rtJson","rtSaveBtn","guardCount","clapLast","cmGestureLast","patrolLaps","patrolDist","shyKind"]) {
+  assert(html.includes('id="' + id + '"'), "missing #" + id);
+}
+
+console.log("ok: syntax, v7, custom-mode helpers, UUIDs, drive encoding, notify parse, sensors, error mapping, markup");
 
 const started = Date.now();
 try {

@@ -5,7 +5,20 @@ A single-page controller for Nathan’s WowWee CoderMIP (same BLE protocol as th
 This is an unofficial page. It is not affiliated with WowWee.
 
 Live page: <https://nmus999.github.io/mip-controller/>  
-Current app version: **v6**. Cache-bust: <https://nmus999.github.io/mip-controller/?v=6>
+Current app version: **v7**. Cache-bust: <https://nmus999.github.io/mip-controller/?v=7>
+
+## v7 notes: custom modes
+
+A **Custom modes** card sits above the sensor panel (the debug log stays at the bottom). Every mode runs on the page, only while connected in App mode (`0x76 0x01`), through the existing serialized write queue. Only one runs at a time; starting one stops the others and the joystick loop and turns on the sensing it needs (`0x0C` radar/gesture, `0x1E` claps). Stopping a mode sends Stop `0x77`, stop-sound `0x06 0x69`, and restores the previous sense / clap setting. Modes pause on disconnect, a fall (status `0x79` position not upright), or a switch to a firmware game mode. **STOP ALL** always sends `0x77` and stop-sound, stops any mode and any recording.
+
+- Movement is `0x78` re-sent every 50 ms while moving, then `0x77`. Custom-mode speed is capped by a **Max speed** slider (default 50%, never the “crazy” bands). Turns are timed (`0x78` spin), so they are approximate: tune **Turn calibration** (ms per 90° at 50% speed) on your floor. Status polling is raised to every 2 s while a mode runs so a fall is noticed.
+- **Guard**: radar on, 5 s arming countdown, then within 30 cm (or only under 10 cm) it flashes the chest red (`0x89`), plays an alarm sound, optionally backs up or turns ~90°, logs each trigger with a timestamp and count, and has a cooldown (3–20 s).
+- **Clap commands**: enables claps; 2/3/4/5 claps each run a chosen action (defaults spin, short dance, forward ~1 s, stop). Shows the last clap count and action.
+- **Gesture driving**: gesture mode; left/right swipe turn ~90°, forward/back drive ~1 s, hold stops, center sweeps spin.
+- **Routine builder**: steps for forward/back (seconds), turn left/right (degrees), spin, sound, chest color, head LEDs, wait. Add / remove / reorder, Play, Loop, Stop. **Record** turns joystick drives into timed steps (played back at the custom-mode speed cap). Save by name in localStorage; export / import as JSON text.
+- **Shy / curious**: Shy backs away (fast under 10 cm, slow with a nervous sound at 10–30 cm, never longer than 3 s). Curious inches forward at 10–30 cm and does a happy sound, green chest and head-LED blink under 10 cm. With nothing in range it idles with an occasional small look-around turn.
+- **Patrol**: back-and-forth, square, figure 8 or random wander at slow/medium/fast (fractions of the max speed). At 10–30 cm it slows and turns away; under 10 cm it stops, backs up and turns. Shows laps (legs for wander) and odometer distance.
+- Limits: radar looks forward only and gives no bearing, MiP has no rear sensors, turn angles and distances are timed estimates, and radar responses only arrive when the reading changes.
 
 ## v6 notes
 
@@ -133,7 +146,7 @@ Tested on the box, without a robot:
 - Battery voltage mapping
 - The HTML loads as a document with the expected controls
 - Sensor decoding (weight degrees, odometer cm, ASCII-hex and raw notifies)
-- Headless Chrome harness with mocked FFE4 notifications
+- Headless Chrome harness with mocked FFE4 notifications, including start/stop, exclusivity, STOP ALL and pause rules for each custom mode
 
 Not tested, because there is no robot on this machine:
 

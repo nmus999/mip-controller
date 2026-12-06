@@ -81,7 +81,7 @@ const mockSource = () => {
       state.maxInflight = Math.max(state.maxInflight, state.inflight);
       if (state.inflight > 1) state.overlapErrors++;
       await new Promise((r) => setTimeout(r, 20));
-      state.writes.push({ kind, bytes });
+      state.writes.push({ kind, bytes, t: performance.now() });
       state.inflight--;
     }
     writeValue(buf) { return this._write(buf, "writeValue"); }
@@ -188,7 +188,7 @@ async function withPage(browser, url, mode, fn) {
   await page.addInitScript((m) => { window.__MIP_HARNESS_MODE = m; }, mode);
   await page.addInitScript(mockSource);
   await page.goto(url, { waitUntil: "domcontentloaded" });
-  await page.waitForFunction(() => document.getElementById("debugLog") && /Page ready v6/.test(document.getElementById("debugLog").textContent || ""));
+  await page.waitForFunction(() => document.getElementById("debugLog") && /Page ready v7/.test(document.getElementById("debugLog").textContent || ""));
   try {
     return await fn(page);
   } finally {
@@ -232,7 +232,7 @@ async function run() {
         app: window.MipProtocol && window.MipProtocol.APP_VERSION
       };
     });
-    if (info.ver !== "v6" || info.app !== "v6") fail("version badge/protocol is " + info.ver + "/" + info.app);
+    if (info.ver !== "v7" || info.app !== "v7") fail("version badge/protocol is " + info.ver + "/" + info.app);
     if (!info.versionInStatus) fail("version label is not next to the status line");
     if (!info.lastIsDebug || !info.debugAfterFooter) fail("debug log is not at the bottom of the page");
     const sensorBeforeDebug = await page.evaluate(() => {
@@ -578,6 +578,539 @@ async function run() {
     await page.click("#odoResetBtn");
     await page.waitForFunction(() => window.__harness.state.writes.some((w) => w.bytes[0] === 0x86), { timeout: 3000 });
     await page.waitForFunction(() => window.__harness.state.writes.some((w) => w.bytes[0] === 0x85), { timeout: 3000 });
+  });
+
+
+  // ---------- v7 custom modes ----------
+  const CONNECTED = () => /Connected to WowWee-MiP-test/.test(document.getElementById("status").textContent || "");
+  async function connectApp(page, scale) {
+    await page.evaluate((s) => { window.__MIP_TIME_SCALE = s || 1; }, scale || 1);
+    await page.click("#connectBtn");
+    await page.waitForFunction(CONNECTED, { timeout: 8000 });
+    await page.waitForFunction(() => window.__harness.state.writes.length > 0, { timeout: 4000 });
+  }
+  const wlen = (page) => page.evaluate(() => window.__harness.state.writes.length);
+  const wafter = (page, n) => page.evaluate((i) => window.__harness.state.writes.slice(i), n);
+  const hasW = (list, ...bytes) => list.some((w) => bytes.every((b, i) => w.bytes[i] === b));
+  const waitW = (page, n, ...bytes) => page.waitForFunction(([i, bs]) =>
+    window.__harness.state.writes.slice(i).some((w) => bs.every((b, k) => w.bytes[k] === b)), [n, bytes], { timeout: 6000 });
+  const emit = (page, bytes, ascii) => page.evaluate(([b, a]) => window.__harness.emitNotify(b, a), [bytes, !!ascii]);
+  const text = (page, id) => page.evaluate((i) => document.getElementById(i).textContent, id);
+  const btnText = (page, id) => page.evaluate((i) => document.getElementById(i).textContent, id);
+  const click = (page, id) => page.evaluate((i) => document.getElementById(i).click(), id);
+  const setSel = (page, id, v) => page.evaluate(([i, val]) => {
+    const el = document.getElementById(i); el.value = val;
+    el.dispatchEvent(new Event("change", { bubbles: true })); el.dispatchEvent(new Event("input", { bubbles: true }));
+  }, [id, String(v)]);
+  const running = (page) => page.evaluate(() => [...document.querySelectorAll(".cm-mode.running")].map((e) => e.id));
+  const noOverlap = async (page) => {
+    const s = await page.evaluate(() => ({ o: window.__harness.state.overlapErrors, m: window.__harness.state.maxInflight }));
+    if (s.o || s.m > 1) fail("GATT writes overlapped: " + JSON.stringify(s));
+  };
+  // contiguous 0x78 packets must keep ~50 ms cadence while a motion runs
+  function cadence(writes) {
+    const d = writes.filter((w) => w.bytes[0] === 0x78).map((w) => w.t);
+    let worst = 0, longest = 0;
+    for (let i = 1; i < d.length; i++) {
+      const gap = d[i] - d[i - 1];
+      if (gap < 400) { worst = Math.max(worst, gap); longest++; }
+    }
+    return { count: d.length, worst, pairs: longest };
+  }
+  const bandOf = (w) => ({ f: w.bytes[1], t: w.bytes[2] });
+  const maxFwdBand = (list) => Math.max(0, ...list.filter((w) => w.bytes[0] === 0x78).map((w) => (w.bytes[1] >= 1 && w.bytes[1] <= 0x20) ? w.bytes[1] : 0));
+
+  await test("custom modes: layout, disabled until connected, enabled in App mode", "success", async (page) => {
+    const info = await page.evaluate(() => {
+      const cmc = document.getElementById("cmCard"), sc = document.getElementById("sensorCard"), dc = document.getElementById("debugCard");
+      const cards = [...document.querySelectorAll(".card")];
+      return {
+        order: !!(cmc.compareDocumentPosition(sc) & Node.DOCUMENT_POSITION_FOLLOWING) && !!(sc.compareDocumentPosition(dc) & Node.DOCUMENT_POSITION_FOLLOWING),
+        debugLast: cards[cards.length - 1] === dc,
+        disabled: ["cmBtn_guard","cmBtn_clap","cmBtn_gesture","cmBtn_shy","cmBtn_patrol","rtPlayBtn","rtLoopBtn"].every((i) => document.getElementById(i).disabled),
+        stopAllEnabled: !document.getElementById("cmStopAllBtn").disabled,
+        speed: document.getElementById("cmSpeedOut").textContent,
+        clapOptions: [2,3,4,5].map((n) => document.getElementById("clapAct" + n).value)
+      };
+    });
+    if (!info.order) fail("custom modes are not above the sensor panel above the debug log");
+    if (!info.debugLast) fail("debug log is not last");
+    if (!info.disabled) fail("mode buttons enabled while disconnected");
+    if (!info.stopAllEnabled) fail("STOP ALL should always be enabled");
+    if (info.speed !== "50%") fail("default max speed " + info.speed);
+    if (info.clapOptions.join() !== "spin,dance,forward,stop") fail("clap defaults " + info.clapOptions);
+    await connectApp(page, 5);
+    const enabled = await page.evaluate(() => ["cmBtn_guard","cmBtn_clap","cmBtn_gesture","cmBtn_shy","cmBtn_patrol","rtPlayBtn","rtLoopBtn"].every((i) => !document.getElementById(i).disabled));
+    if (!enabled) fail("mode buttons not enabled after connect in App mode");
+  });
+
+  await test("guard: countdown, radar trigger (flash+alarm+count+timestamp), cooldown, stop restores", "success", async (page) => {
+    await connectApp(page, 5);
+    // previous sense mode = Gesture, to prove it is restored
+    await setSel(page, "senseMode", 2);
+    await page.waitForTimeout(100);
+    const n0 = await wlen(page);
+    await click(page, "cmBtn_guard");
+    await waitW(page, n0, 0x0C, 0x04);
+    const st1 = await text(page, "cmSt_guard");
+    if (!/Arming in/.test(st1)) fail("no arming countdown: " + st1);
+    await emit(page, [0x0C, 0x03]); // object during countdown must not trigger
+    await page.waitForTimeout(200);
+    if (await text(page, "guardCount") !== "0") fail("triggered while still arming");
+    await page.waitForFunction(() => /ARMED|TRIGGERED/.test(document.getElementById("cmSt_guard").textContent), { timeout: 4000 });
+    // radar still reports "near" -> trigger once armed
+    await waitW(page, n0, 0x89, 255, 0, 0);
+    await waitW(page, n0, 0x06, 54);
+    if (await text(page, "guardCount") !== "1") fail("guard count " + await text(page, "guardCount"));
+    if (!/\d/.test(await text(page, "guardLast"))) fail("no timestamp");
+    const log1 = await text(page, "debugLog");
+    if (!/Guard trigger #1 at /.test(log1)) fail("trigger not logged with timestamp: " + log1);
+    // still in range during cooldown (5 s / 5 = 1 s): count stays 1
+    await page.waitForTimeout(500);
+    if (await text(page, "guardCount") !== "1") fail("cooldown did not suppress a second trigger");
+    await page.waitForFunction(() => document.getElementById("guardCount").textContent === "2", { timeout: 3000 });
+    const nStop = await wlen(page);
+    await click(page, "cmBtn_guard");
+    await waitW(page, nStop, 0x0C, 0x02);
+    const after = await wafter(page, nStop);
+    const iStop = after.findIndex((w) => w.bytes[0] === 0x77);
+    const iMute = after.findIndex((w) => w.bytes[0] === 0x06 && w.bytes[1] === 105);
+    const iSense = after.findIndex((w) => w.bytes[0] === 0x0C && w.bytes[1] === 0x02);
+    if (iStop < 0 || iMute < 0 || iSense < 0 || !(iStop < iMute && iMute < iSense)) fail("stop sequence 0x77, 0x06 0x69, restore 0x0C 0x02 missing/out of order: " + JSON.stringify(after.map((w) => w.bytes)));
+    if ((await running(page)).length) fail("mode still marked running");
+    await noOverlap(page);
+  });
+
+  await test("guard: optional back-up reaction drives 0x78 every 50 ms", "success", async (page) => {
+    await connectApp(page, 5);
+    await setSel(page, "guardResp", "back");
+    await setSel(page, "guardCooldown", "20");
+    const n0 = await wlen(page);
+    await click(page, "cmBtn_guard");
+    await page.waitForFunction(() => /ARMED/.test(document.getElementById("cmSt_guard").textContent), { timeout: 4000 });
+    await emit(page, [0x0C, 0x02], true); // 10-30 cm, ASCII-hex
+    await page.waitForFunction(() => document.getElementById("guardCount").textContent === "1", { timeout: 2000 });
+    await page.waitForTimeout(700);
+    const w = await wafter(page, n0);
+    const drives = w.filter((x) => x.bytes[0] === 0x78);
+    if (!drives.length) fail("back-up reaction sent no 0x78");
+    if (!drives.every((x) => x.bytes[1] >= 0x21 && x.bytes[1] <= 0x40 && x.bytes[2] === 0)) fail("back-up bands wrong: " + JSON.stringify(drives.map((x) => x.bytes)));
+    const c = cadence(w);
+    if (c.pairs > 0 && c.worst > 130) fail("drive cadence too slow: " + JSON.stringify(c));
+    await click(page, "cmBtn_guard");
+  });
+
+  await test("clap commands: enable claps, per-count actions, last clap shown, editable map", "success", async (page) => {
+    await connectApp(page, 5);
+    const n0 = await wlen(page);
+    await click(page, "cmBtn_clap");
+    await waitW(page, n0, 0x1E, 0x01);
+    // 2 claps = spin right (turn band 0x41..0x60 in byte 2)
+    const n1 = await wlen(page);
+    await emit(page, [0x1D, 0x02]);
+    await page.waitForFunction((i) => window.__harness.state.writes.slice(i).some((w) => w.bytes[0] === 0x78 && w.bytes[2] >= 0x41 && w.bytes[2] <= 0x60), n1, { timeout: 3000 });
+    if (!/2 claps/.test(await text(page, "clapLast"))) fail("last clap not shown: " + await text(page, "clapLast"));
+    await page.waitForFunction((i) => window.__harness.state.writes.slice(i).some((w) => w.bytes[0] === 0x77), n1, { timeout: 4000 });
+    const spin = await wafter(page, n1);
+    const c = cadence(spin);
+    if (c.worst > 130) fail("spin cadence " + JSON.stringify(c));
+    // 3 claps = dance: sound 76 plus both turn directions
+    const n2 = await wlen(page);
+    await emit(page, [0x1D, 0x03], true);
+    await waitW(page, n2, 0x06, 76);
+    await page.waitForFunction((i) => { const w = window.__harness.state.writes.slice(i); return w.some((x) => x.bytes[0] === 0x78 && x.bytes[2] >= 0x41 && x.bytes[2] <= 0x60) && w.some((x) => x.bytes[0] === 0x78 && x.bytes[2] >= 0x61 && x.bytes[2] <= 0x80); }, n2, { timeout: 4000 });
+    // 4 claps = forward ~1 s
+    const n3 = await wlen(page);
+    await emit(page, [0x1D, 0x04]);
+    await page.waitForFunction((i) => window.__harness.state.writes.slice(i).some((w) => w.bytes[0] === 0x78 && w.bytes[1] >= 1 && w.bytes[1] <= 0x20 && w.bytes[2] === 0), n3, { timeout: 3000 });
+    // remap 5 claps to "sound"
+    await setSel(page, "clapAct5", "sound");
+    const n4 = await wlen(page);
+    await emit(page, [0x1D, 0x05]);
+    await waitW(page, n4, 0x06, 93);
+    if (!/5 claps/.test(await text(page, "clapLast"))) fail("last clap 5 not shown");
+    // unmapped count is reported, nothing driven
+    const n5 = await wlen(page);
+    await emit(page, [0x1D, 0x07]);
+    await page.waitForTimeout(200);
+    if (!/no action/.test(await text(page, "clapLast"))) fail("unmapped clap count message missing: " + await text(page, "clapLast"));
+    if ((await wafter(page, n5)).some((w) => w.bytes[0] === 0x78)) fail("unmapped clap drove the robot");
+    await click(page, "cmBtn_clap");
+    await noOverlap(page);
+  });
+
+  await test("gesture driving: swipes turn, forward/back drive, hold stops, sweeps spin", "success", async (page) => {
+    await connectApp(page, 5);
+    const n0 = await wlen(page);
+    await click(page, "cmBtn_gesture");
+    await waitW(page, n0, 0x0C, 0x02);
+    const cases = [
+      ["left swipe", [0x0A, 0x0A], (w) => w.bytes[2] >= 0x61 && w.bytes[2] <= 0x80 && w.bytes[1] === 0],
+      ["right swipe", [0x0A, 0x0B], (w) => w.bytes[2] >= 0x41 && w.bytes[2] <= 0x60 && w.bytes[1] === 0],
+      ["forward", [0x0A, 0x0F], (w) => w.bytes[1] >= 1 && w.bytes[1] <= 0x20 && w.bytes[2] === 0],
+      ["back", [0x0A, 0x10], (w) => w.bytes[1] >= 0x21 && w.bytes[1] <= 0x40 && w.bytes[2] === 0],
+      ["sweep left", [0x0A, 0x0C], (w) => w.bytes[2] >= 0x61 && w.bytes[2] <= 0x80],
+      ["sweep right", [0x0A, 0x0D], (w) => w.bytes[2] >= 0x41 && w.bytes[2] <= 0x60]
+    ];
+    for (const [name, bytes, pred] of cases) {
+      const n = await wlen(page);
+      await emit(page, bytes, name === "back");
+      await page.waitForFunction(([i, src]) => window.__harness.state.writes.slice(i).some((w) => w.bytes[0] === 0x78 && (new Function("w", "return " + src))(w)), [n, "(" + pred.toString() + ")(w)"], { timeout: 3000 }).catch(() => { throw new Error(name + " did not drive as expected"); });
+      await page.waitForFunction((i) => window.__harness.state.writes.slice(i).some((w) => w.bytes[0] === 0x77), n, { timeout: 5000 });
+    }
+    if (!/Back|Center sweep right/.test(await text(page, "cmGestureLast"))) fail("last gesture not shown: " + await text(page, "cmGestureLast"));
+    // hold interrupts a running action
+    await emit(page, [0x0A, 0x0D]);
+    await page.waitForTimeout(150);
+    const nh = await wlen(page);
+    await emit(page, [0x0A, 0x0E]);
+    await waitW(page, nh, 0x77);
+    await page.waitForTimeout(250);
+    const tail = await wafter(page, nh);
+    const afterStop = tail.slice(tail.findIndex((w) => w.bytes[0] === 0x77) + 1);
+    if (afterStop.some((w) => w.bytes[0] === 0x78)) fail("hold did not stop driving: " + JSON.stringify(afterStop.map((w) => w.bytes)));
+    await click(page, "cmBtn_gesture");
+    await waitW(page, nh, 0x0C, 0x00);
+  });
+
+  await test("routine builder: add/reorder/remove, play, loop, stop, record, save, export/import", "success", async (page) => {
+    await connectApp(page, 5);
+    const add = async (type, extra) => {
+      await setSel(page, "rtType", type);
+      if (extra && extra.num != null) await page.evaluate((v) => { document.getElementById("rtNum").value = v; }, extra.num);
+      if (extra && extra.sound) await setSel(page, "rtSound", extra.sound);
+      if (extra && extra.color) await page.evaluate((v) => { document.getElementById("rtColor").value = v; }, extra.color);
+      if (extra && extra.head) await setSel(page, "rtHead", extra.head);
+      await click(page, "rtAddBtn");
+    };
+    await add("forward", { num: 0.5 });
+    await add("sound", { sound: "29" });
+    await add("right", { num: 90 });
+    await add("chest", { color: "#00ff00" });
+    await add("head", { head: "3,3,3,3" });
+    await add("wait", { num: 0.5 });
+    await add("back", { num: 0.5 });
+    await add("spin", { num: 360 });
+    let list = await page.evaluate(() => [...document.querySelectorAll("#rtSteps > li")].map((l) => l.firstChild.textContent.trim()));
+    if (list.length !== 8) fail("expected 8 steps: " + JSON.stringify(list));
+    // move step 2 (sound) up above forward, remove the spin
+    await page.evaluate(() => document.querySelectorAll("#rtSteps > li")[1].querySelector(".rt-move-up").click());
+    await page.evaluate(() => { const li = document.querySelectorAll("#rtSteps > li"); li[li.length - 1].querySelector(".rt-remove").click(); });
+    list = await page.evaluate(() => [...document.querySelectorAll("#rtSteps > li")].map((l) => l.firstChild.textContent.trim()));
+    if (list.length !== 7 || !/^Sound 29/.test(list[0]) || !/^Forward/.test(list[1])) fail("reorder/remove failed: " + JSON.stringify(list));
+    // export / import round trip
+    await page.evaluate(() => { document.getElementById("rtName").value = "demo"; });
+    await click(page, "rtExportBtn");
+    const exported = await page.evaluate(() => document.getElementById("rtJson").value);
+    const parsed = JSON.parse(exported);
+    if (parsed.name !== "demo" || parsed.steps.length !== 7 || parsed.steps[0].type !== "sound") fail("export JSON wrong: " + exported);
+    await click(page, "rtClearBtn");
+    if ((await page.evaluate(() => document.querySelectorAll("#rtSteps > li button").length)) !== 0) fail("clear failed");
+    await click(page, "rtImportBtn");
+    list = await page.evaluate(() => [...document.querySelectorAll("#rtSteps > li")].map((l) => l.firstChild.textContent.trim()));
+    if (list.length !== 7) fail("import failed: " + list.length + " " + await text(page, "cmStatus"));
+    await page.evaluate(() => { document.getElementById("rtJson").value = "{ nope"; });
+    await click(page, "rtImportBtn");
+    if (!/Import failed/.test(await text(page, "cmStatus"))) fail("bad import not reported");
+    list = await page.evaluate(() => document.querySelectorAll("#rtSteps > li").length);
+    if (list !== 7) fail("bad import changed the routine");
+    // save to localStorage, load back
+    await click(page, "rtSaveBtn");
+    const stored = await page.evaluate(() => JSON.parse(localStorage.getItem("mipRoutines") || "{}"));
+    if (!stored.demo || stored.demo.length !== 7) fail("not saved to localStorage: " + JSON.stringify(stored));
+    await click(page, "rtClearBtn");
+    await click(page, "rtLoadBtn");
+    if ((await page.evaluate(() => document.querySelectorAll("#rtSteps > li").length)) !== 7) fail("load from saved failed");
+    // play once
+    const n0 = await wlen(page);
+    await click(page, "rtPlayBtn");
+    await page.waitForFunction(() => document.getElementById("rtStopBtn").disabled && !document.querySelector("#cmBox_routine.running"), { timeout: 12000 });
+    const w = await wafter(page, n0);
+    if (!hasW(w, 0x06, 29, 0)) fail("sound step missing");
+    if (!hasW(w, 0x84, 0, 255, 0)) fail("chest color step missing");
+    if (!hasW(w, 0x8A, 3, 3, 3, 3)) fail("head LED step missing");
+    if (!w.some((x) => x.bytes[0] === 0x78 && x.bytes[1] >= 1 && x.bytes[1] <= 0x20)) fail("forward step missing");
+    if (!w.some((x) => x.bytes[0] === 0x78 && x.bytes[1] >= 0x21 && x.bytes[1] <= 0x40)) fail("back step missing");
+    if (!w.some((x) => x.bytes[0] === 0x78 && x.bytes[2] >= 0x41 && x.bytes[2] <= 0x60)) fail("turn right step missing");
+    if (!hasW(w, 0x77)) fail("routine did not end with Stop");
+    const iSound = w.findIndex((x) => x.bytes[0] === 0x06 && x.bytes[1] === 29);
+    const iFwd = w.findIndex((x) => x.bytes[0] === 0x78 && x.bytes[1] >= 1 && x.bytes[1] <= 0x20);
+    if (!(iSound >= 0 && iSound < iFwd)) fail("steps ran out of order");
+    // loop, then stop
+    const n1 = await wlen(page);
+    await click(page, "rtLoopBtn");
+    await page.waitForFunction(() => /pass 2/.test(document.getElementById("cmSt_routine").textContent), { timeout: 14000 });
+    await click(page, "rtStopBtn");
+    await page.waitForTimeout(300);
+    const n2 = await wlen(page);
+    await page.waitForTimeout(400);
+    if ((await wafter(page, n2)).some((x) => x.bytes[0] === 0x78)) fail("routine kept driving after Stop");
+    if ((await running(page)).length) fail("routine still running after Stop");
+    await noOverlap(page);
+  });
+
+  await test("routine record: joystick drives become timed steps; speed cap slider limits drive bands", "success", async (page) => {
+    await connectApp(page, 5);
+    await click(page, "rtRecBtn");
+    if (await btnText(page, "rtRecBtn") !== "Record: ON") fail("record did not turn on");
+    await page.evaluate(() => {
+      const stick = document.getElementById("stick");
+      const r = stick.getBoundingClientRect();
+      stick.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerId: 1, clientX: r.left + r.width / 2, clientY: r.top + r.height * 0.1 }));
+    });
+    await page.waitForTimeout(600);
+    await page.evaluate(() => document.getElementById("stick").dispatchEvent(new PointerEvent("pointerup", { bubbles: true, pointerId: 1 })));
+    await page.waitForTimeout(700);
+    await page.evaluate(() => {
+      const stick = document.getElementById("stick");
+      const r = stick.getBoundingClientRect();
+      stick.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerId: 1, clientX: r.left + r.width * 0.95, clientY: r.top + r.height / 2 }));
+    });
+    await page.waitForTimeout(400);
+    await page.evaluate(() => document.getElementById("stick").dispatchEvent(new PointerEvent("pointerup", { bubbles: true, pointerId: 1 })));
+    await click(page, "rtRecBtn");
+    const list = await page.evaluate(() => [...document.querySelectorAll("#rtSteps > li")].map((l) => l.firstChild.textContent.trim()));
+    if (!list.some((s) => /^Forward 0\.[4-8]s/.test(s))) fail("recorded forward missing: " + JSON.stringify(list));
+    if (!list.some((s) => /^Wait/.test(s))) fail("recorded pause missing: " + JSON.stringify(list));
+    if (!list.some((s) => /^Turn right/.test(s))) fail("recorded turn missing: " + JSON.stringify(list));
+    // cap: 100% vs 20% max forward band during a gesture drive
+    await setSel(page, "cmSpeed", 100);
+    await click(page, "cmBtn_gesture");
+    await page.waitForTimeout(150);
+    let n = await wlen(page);
+    await emit(page, [0x0A, 0x0F]);
+    await page.waitForFunction((i) => window.__harness.state.writes.slice(i).some((w) => w.bytes[0] === 0x77), n, { timeout: 4000 });
+    const fast = maxFwdBand(await wafter(page, n));
+    await setSel(page, "cmSpeed", 20);
+    if (await text(page, "cmSpeedOut") !== "20%") fail("speed label " + await text(page, "cmSpeedOut"));
+    n = await wlen(page);
+    await emit(page, [0x0A, 0x0F]);
+    await page.waitForFunction((i) => window.__harness.state.writes.slice(i).some((w) => w.bytes[0] === 0x77), n, { timeout: 4000 });
+    const slow = maxFwdBand(await wafter(page, n));
+    if (!(fast === 0x20 && slow > 0 && slow < fast && slow <= 0x08)) fail("speed cap bands fast=" + fast + " slow=" + slow);
+    await click(page, "cmBtn_gesture");
+  });
+
+  await test("shy / curious: backs away, inches forward, happy reaction, look-around when idle", "success", async (page) => {
+    await connectApp(page, 10);
+    const n0 = await wlen(page);
+    await click(page, "cmBtn_shy");
+    await waitW(page, n0, 0x0C, 0x04);
+    // idle: occasional small turn (radar none)
+    await page.waitForFunction((i) => window.__harness.state.writes.slice(i).some((w) => w.bytes[0] === 0x78 && w.bytes[1] === 0 && w.bytes[2] > 0), n0, { timeout: 4000 });
+    // shy: under 10 cm -> back away quickly
+    let n = await wlen(page);
+    await emit(page, [0x0C, 0x03]);
+    await page.waitForFunction((i) => window.__harness.state.writes.slice(i).some((w) => w.bytes[0] === 0x78 && w.bytes[1] >= 0x21 && w.bytes[1] <= 0x40), n, { timeout: 3000 });
+    const fastBack = (await wafter(page, n)).filter((w) => w.bytes[0] === 0x78 && w.bytes[1] >= 0x21).map((w) => w.bytes[1] - 0x20);
+    // shy: 10-30 cm -> slower back-up and nervous sound
+    n = await wlen(page);
+    await emit(page, [0x0C, 0x02]);
+    await waitW(page, n, 0x06, 86);
+    await page.waitForTimeout(200);
+    const slowBack = (await wafter(page, n)).filter((w) => w.bytes[0] === 0x78 && w.bytes[1] >= 0x21).map((w) => w.bytes[1] - 0x20).slice(-3);
+    if (!(slowBack.length && Math.max(...slowBack) < Math.max(...fastBack))) fail("10-30 cm back-up not slower: fast=" + fastBack + " slow=" + slowBack);
+    // nothing detected -> stop
+    n = await wlen(page);
+    await emit(page, [0x0C, 0x01]);
+    await waitW(page, n, 0x77);
+    // switch to curious live
+    await setSel(page, "shyKind", "curious");
+    n = await wlen(page);
+    await emit(page, [0x0C, 0x02]);
+    await page.waitForFunction((i) => window.__harness.state.writes.slice(i).some((w) => w.bytes[0] === 0x78 && w.bytes[1] >= 1 && w.bytes[1] <= 0x20 && w.bytes[2] === 0), n, { timeout: 3000 });
+    await page.waitForTimeout(500);
+    const pulses = await wafter(page, n);
+    if (!hasW(pulses, 0x77)) fail("curious inching should pause between pulses");
+    n = await wlen(page);
+    await emit(page, [0x0C, 0x03]);
+    await waitW(page, n, 0x06, 93);
+    await waitW(page, n, 0x84, 0, 255, 0);
+    await waitW(page, n, 0x8A, 3, 3, 3, 3);
+    await waitW(page, n, 0x77);
+    if (!/Curious/.test(await text(page, "cmSt_shy"))) fail("status line " + await text(page, "cmSt_shy"));
+    await click(page, "cmBtn_shy");
+    await noOverlap(page);
+  });
+
+  await test("patrol: pattern, radar avoidance (slow + turn away; stop, back, turn), laps and odometer distance", "success", async (page) => {
+    await connectApp(page, 10);
+    await setSel(page, "patrolPattern", "square");
+    const n0 = await wlen(page);
+    await click(page, "cmBtn_patrol");
+    await waitW(page, n0, 0x0C, 0x04);
+    await waitW(page, n0, 0x85);
+    await page.waitForFunction((i) => window.__harness.state.writes.slice(i).some((w) => w.bytes[0] === 0x78 && w.bytes[1] >= 1 && w.bytes[1] <= 0x20), n0, { timeout: 3000 });
+    await emit(page, [0x85, 0x00, 0x00, 0x00, 0x00], true);
+    await emit(page, [0x85, 0x00, 0x00, 0x12, 0xF2], true); // +100 cm
+    if (!/100 cm/.test(await text(page, "patrolDist"))) fail("patrol distance: " + await text(page, "patrolDist"));
+    const speedsOpen = (await wafter(page, n0)).filter((w) => w.bytes[0] === 0x78 && w.bytes[1] >= 1 && w.bytes[1] <= 0x20).map((w) => w.bytes[1]);
+    // 10-30 cm: slow down and turn away
+    let n = await wlen(page);
+    await emit(page, [0x0C, 0x02]);
+    await page.waitForFunction((i) => window.__harness.state.writes.slice(i).some((w) => w.bytes[0] === 0x78 && w.bytes[2] >= 0x41), n, { timeout: 3000 });
+    const near = await wafter(page, n);
+    const firstFwd = near.find((w) => w.bytes[0] === 0x78 && w.bytes[1] >= 1 && w.bytes[1] <= 0x20);
+    if (firstFwd && firstFwd.bytes[1] > Math.max(...speedsOpen)) fail("did not slow down at 10-30 cm");
+    await emit(page, [0x0C, 0x01]);
+    // under 10 cm: stop, back up, turn
+    await page.waitForTimeout(400);
+    n = await wlen(page);
+    await emit(page, [0x0C, 0x03]);
+    await page.waitForFunction((i) => { const w = window.__harness.state.writes.slice(i); const b = w.findIndex((x) => x.bytes[0] === 0x78 && x.bytes[1] >= 0x21 && x.bytes[1] <= 0x40); return b >= 0 && w.slice(b).some((x) => x.bytes[0] === 0x78 && x.bytes[2] >= 0x41); }, n, { timeout: 4000 }).catch(async () => {
+      throw new Error("patrol did not back up then turn: " + JSON.stringify((await wafter(page, n)).slice(0, 40).map((w) => w.bytes)));
+    });
+    if (!hasW(await wafter(page, n), 0x77)) fail("patrol did not stop before backing up");
+    await emit(page, [0x0C, 0x01]);
+    await page.waitForFunction(() => Number(document.getElementById("patrolLaps").textContent) >= 1, { timeout: 8000 });
+    await click(page, "cmBtn_patrol");
+    for (const [pat] of [["back_forth"], ["figure8"], ["wander"]]) {
+      await setSel(page, "patrolPattern", pat);
+      const m = await wlen(page);
+      await click(page, "cmBtn_patrol");
+      await page.waitForFunction((i) => window.__harness.state.writes.slice(i).some((w) => w.bytes[0] === 0x78), m, { timeout: 3000 });
+      await click(page, "cmBtn_patrol");
+    }
+    await noOverlap(page);
+  });
+
+  await test("exclusivity: only one mode runs; starting one stops the others and the joystick loop", "success", async (page) => {
+    await connectApp(page, 5);
+    // joystick drive in progress
+    await page.evaluate(() => {
+      const stick = document.getElementById("stick");
+      const r = stick.getBoundingClientRect();
+      stick.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerId: 1, clientX: r.left + r.width / 2, clientY: r.top + r.height * 0.1 }));
+    });
+    await page.waitForTimeout(200);
+    await click(page, "cmBtn_guard");
+    await page.waitForFunction(() => document.getElementById("cmBtn_guard").textContent === "Stop");
+    await page.waitForTimeout(150);
+    let n = await wlen(page);
+    await page.waitForTimeout(400);
+    if ((await wafter(page, n)).some((w) => w.bytes[0] === 0x78)) fail("joystick drive loop kept running after a custom mode started");
+    if ((await running(page)).join() !== "cmBox_guard") fail("running: " + await running(page));
+    n = await wlen(page);
+    await click(page, "cmBtn_clap");
+    await page.waitForFunction(() => document.getElementById("cmBtn_clap").textContent === "Stop");
+    await waitW(page, n, 0x1E, 0x01);
+    const r = await running(page);
+    if (r.join() !== "cmBox_clap") fail("mode exclusivity broken: " + r);
+    if (await btnText(page, "cmBtn_guard") !== "Start") fail("guard button still says Stop");
+    if (!/Stopped/.test(await text(page, "cmSt_guard"))) fail("guard status after being replaced: " + await text(page, "cmSt_guard"));
+    const sw = await wafter(page, n);
+    if (!hasW(sw, 0x77) || !hasW(sw, 0x06, 105)) fail("switching modes did not send Stop + stop-sound");
+    if (!hasW(sw, 0x1E, 0x01)) fail("clap mode did not enable claps");
+    // guard's radar no longer triggers anything
+    await emit(page, [0x0C, 0x03]);
+    await page.waitForTimeout(300);
+    if (await text(page, "guardCount") !== "0") fail("stopped guard still counted");
+    // cycle through every other mode quickly
+    for (const id of ["gesture", "shy", "patrol"]) {
+      await click(page, "cmBtn_" + id);
+      await page.waitForFunction((i) => { const c = window.__mipCustomState(); return c.active === i && !c.starting; }, id);
+      const rr = await running(page);
+      if (rr.length !== 1 || rr[0] !== "cmBox_" + id) fail("exclusivity at " + id + ": " + rr);
+    }
+    await click(page, "rtPlayBtn");
+    await page.waitForFunction(() => /no steps|Nothing to play/i.test(document.getElementById("cmSt_routine").textContent), { timeout: 3000 });
+    await page.waitForFunction(() => !document.querySelector(".cm-mode.running"), { timeout: 3000 });
+    await noOverlap(page);
+  });
+
+  await test("STOP ALL: stops motion, sound and the running mode; works with nothing running", "success", async (page) => {
+    await connectApp(page, 5);
+    await setSel(page, "rtType", "forward");
+    await click(page, "rtAddBtn");
+    await click(page, "rtLoopBtn");
+    await page.waitForFunction(() => !document.getElementById("rtStopBtn").disabled);
+    await page.waitForFunction(() => window.__harness.state.writes.some((w) => w.bytes[0] === 0x78), { timeout: 3000 });
+    const n = await wlen(page);
+    await click(page, "cmStopAllBtn");
+    await waitW(page, n, 0x77);
+    await waitW(page, n, 0x06, 105);
+    await page.waitForTimeout(100);
+    const m = await wlen(page);
+    await page.waitForTimeout(500);
+    if ((await wafter(page, m)).some((w) => w.bytes[0] === 0x78)) fail("still driving after STOP ALL");
+    if ((await running(page)).length) fail("mode still running after STOP ALL");
+    if (!/STOP ALL/.test(await text(page, "cmStatus"))) fail("status after STOP ALL: " + await text(page, "cmStatus"));
+    const k = await wlen(page);
+    await click(page, "cmStopAllBtn");
+    await waitW(page, k, 0x77);
+    // STOP ALL also ends a recording
+    await click(page, "rtRecBtn");
+    await click(page, "cmStopAllBtn");
+    await page.waitForFunction(() => document.getElementById("rtRecBtn").textContent === "Record: off", { timeout: 2000 });
+  });
+
+  await test("pause: disconnect, fall, firmware-mode switch; refuse to start when not upright", "success", async (page) => {
+    await connectApp(page, 5);
+    // fall
+    await click(page, "cmBtn_clap");
+    await page.waitForFunction(() => document.getElementById("cmBtn_clap").textContent === "Stop");
+    let n = await wlen(page);
+    await emit(page, [0x79, 0x60, 0x02]); // upright keeps running
+    await page.waitForTimeout(150);
+    if ((await running(page)).length !== 1) fail("upright status stopped the mode");
+    await emit(page, [0x79, 0x60, 0x00]); // on back
+    await page.waitForFunction(() => document.getElementById("cmBtn_clap").textContent === "Start", { timeout: 2000 });
+    if (!/fall|upright/i.test(await text(page, "cmSt_clap"))) fail("pause reason missing: " + await text(page, "cmSt_clap"));
+    const afterFall = await wafter(page, n);
+    if (!hasW(afterFall, 0x77) || !hasW(afterFall, 0x06, 105)) fail("fall pause did not send Stop + stop-sound");
+    n = await wlen(page);
+    await click(page, "cmBtn_guard");
+    await page.waitForTimeout(250);
+    if ((await running(page)).length) fail("mode started while not upright");
+    if (!/not upright/.test(await text(page, "cmStatus"))) fail("refusal message: " + await text(page, "cmStatus"));
+    if (hasW(await wafter(page, n), 0x0C, 0x04)) fail("sense mode was turned on for a refused start");
+    await emit(page, [0x79, 0x60, 0x02]);
+    // firmware mode switch
+    await click(page, "cmBtn_gesture");
+    await page.waitForFunction(() => document.getElementById("cmBtn_gesture").textContent === "Stop");
+    n = await wlen(page);
+    await page.evaluate(() => { document.getElementById("mode").value = "4"; window.__mipSetGameMode(4); });
+    await waitW(page, n, 0x76, 0x04);
+    const fw = await wafter(page, n);
+    const iStop = fw.findIndex((w) => w.bytes[0] === 0x77);
+    const iMode = fw.findIndex((w) => w.bytes[0] === 0x76 && w.bytes[1] === 0x04);
+    if (iStop < 0 || iStop > iMode) fail("Stop must precede the firmware mode write: " + JSON.stringify(fw.map((w) => w.bytes)));
+    if ((await running(page)).length) fail("mode still running in Dance");
+    if (!(await page.evaluate(() => document.getElementById("cmBtn_guard").disabled))) fail("mode buttons should be disabled outside App mode");
+    // back to App, start, then disconnect mid-run
+    await page.evaluate(() => { document.getElementById("mode").value = "1"; window.__mipSetGameMode(1); });
+    await page.waitForFunction(() => !document.getElementById("cmBtn_shy").disabled, { timeout: 8000 });
+    await page.waitForTimeout(300);
+    await click(page, "cmBtn_shy");
+    await page.waitForFunction(() => document.getElementById("cmBtn_shy").textContent === "Stop");
+    await page.evaluate(() => { window.__harness.state.refuseConnect = true; window.__harness.fireDisconnect(); });
+    await page.waitForFunction(() => document.getElementById("cmBtn_shy").textContent === "Start", { timeout: 2000 });
+    if (!/disconnect/i.test(await text(page, "cmSt_shy"))) fail("disconnect reason: " + await text(page, "cmSt_shy"));
+    const k = await wlen(page);
+    await page.waitForTimeout(600);
+    if ((await wafter(page, k)).some((w) => [0x78, 0x77, 0x06].includes(w.bytes[0]))) fail("writes after disconnect: " + JSON.stringify((await wafter(page, k)).map((w) => w.bytes)));
+  });
+
+  await test("sensing: modes turn on what they need; stop restores previous sense mode and clap setting; panel locks while running", "success", async (page) => {
+    await connectApp(page, 5);
+    await page.evaluate(() => { document.getElementById("clapEnable").checked = false; });
+    const n0 = await wlen(page);
+    await click(page, "cmBtn_clap");
+    await waitW(page, n0, 0x1E, 0x01);
+    if (!(await page.evaluate(() => document.getElementById("clapEnable").disabled && document.getElementById("senseMode").disabled))) fail("sensor panel toggles should lock while a mode runs");
+    const n1 = await wlen(page);
+    await click(page, "cmBtn_clap");
+    await waitW(page, n1, 0x1E, 0x00); // previous: claps off
+    if (await page.evaluate(() => document.getElementById("senseMode").disabled)) fail("sensor panel still locked after stop");
+    // claps were on before: stay on after
+    await page.evaluate(() => { const c = document.getElementById("clapEnable"); c.checked = true; c.dispatchEvent(new Event("change", { bubbles: true })); });
+    const n2 = await wlen(page);
+    await click(page, "cmBtn_clap");
+    await page.waitForFunction(() => { const c = window.__mipCustomState(); return c.active === "clap" && !c.starting; });
+    await click(page, "cmBtn_clap");
+    await page.waitForFunction((i) => window.__harness.state.writes.slice(i).some((w) => w.bytes[0] === 0x77), n2, { timeout: 3000 });
+    await page.waitForTimeout(300);
+    if (hasW(await wafter(page, n2), 0x1E, 0x00)) fail("claps were disabled although they were on before the mode");
   });
 
   await browser.close();

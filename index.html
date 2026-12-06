@@ -195,6 +195,15 @@
       justify-content: center;
       gap: 4px;
     }
+    .big-stop { width: 100%; min-height: 64px; font-size: 1.35rem; letter-spacing: .06em; background: #b3202f; border-color: #ff5d6c; }
+    .cm-mode { border: 1px solid var(--line); border-radius: 12px; padding: 10px; margin-top: 12px; background: rgba(0,0,0,.12); }
+    .cm-mode.running { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(62,224,197,.25); }
+    .rt-steps { margin: 8px 0 0; padding-left: 1.4rem; font-size: .9rem; }
+    .rt-steps li { margin: 3px 0; }
+    .rt-steps li.current { color: var(--accent); font-weight: 700; }
+    .rt-steps button { min-height: 28px; padding: 2px 8px; margin-left: 4px; font-size: .8rem; }
+    #rtJson, #rtName, #rtNum { width: 100%; background: #0f1829; color: var(--text); border: 1px solid var(--line); border-radius: 12px; padding: 8px 10px; font: inherit; }
+    #rtJson { margin-top: 8px; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; }
     .radar-none { background: #1a2336; color: var(--muted); }
     .radar-mid { background: #3d3110; color: #ffc857; border-color: #7a6420; }
     .radar-near { background: #4a1520; color: #ff8a96; border-color: #8a2a3a; }
@@ -256,7 +265,7 @@
 
   <section class="card">
     <div class="row" style="justify-content:space-between">
-      <div class="status"><span id="dot" class="dot"></span><div id="status">Disconnected</div><span id="verOut" class="ver">v6</span></div>
+      <div class="status"><span id="dot" class="dot"></span><div id="status">Disconnected</div><span id="verOut" class="ver">v7</span></div>
       <div class="row">
         <button id="connectBtn" class="primary" type="button">Connect</button>
         <button id="scanAllBtn" class="ghost" type="button">Browse all devices</button>
@@ -365,6 +374,105 @@
     This page is not affiliated with WowWee. Keep the robot on a clear floor the first time you try it.
   </footer>
 
+  <section class="card" id="cmCard">
+    <div class="row" style="justify-content:space-between;align-items:center">
+      <strong>Custom modes</strong>
+      <span class="ver" id="cmBadge">idle</span>
+    </div>
+    <p class="hint" style="text-align:left;margin:.5rem 0 10px">These run on this page, only while the robot is in <b>App mode</b> (0x76 0x01). One mode at a time. Starting a mode stops the joystick, turns on the sensing it needs, and stopping it sends Stop (0x77), stop-sound (0x06 0x69) and restores your previous radar/gesture setting. Modes pause on disconnect, a fall (not upright), or a switch to a firmware mode. MiP has <b>no rear sensors</b>: keep clear space behind it, and start with a small speed cap (single 18650 cell).</p>
+
+    <button id="cmStopAllBtn" type="button" class="danger big-stop">STOP ALL</button>
+    <div id="cmStatus" class="readout" style="margin:10px 0">No custom mode running.</div>
+
+    <div class="grid two">
+      <div>
+        <label for="cmSpeed">Max speed for custom modes: <b id="cmSpeedOut">50%</b></label>
+        <input id="cmSpeed" type="range" min="10" max="100" step="5" value="50">
+      </div>
+      <div>
+        <label for="cmTurnCal">Turn calibration, ms per 90° at 50% speed: <b id="cmTurnCalOut">800</b></label>
+        <input id="cmTurnCal" type="range" min="300" max="1800" step="50" value="800">
+      </div>
+    </div>
+
+    <div class="cm-mode" id="cmBox_guard">
+      <div class="row" style="justify-content:space-between"><strong>1. Guard</strong><button id="cmBtn_guard" type="button" class="primary" disabled>Start</button></div>
+      <div class="hint" id="cmSt_guard" style="text-align:left">Radar on. Arms after a 5 s countdown, then flashes red and sounds an alarm when something is within 30 cm.</div>
+      <div class="grid two" style="margin-top:8px">
+        <div><label for="guardRange">Trigger</label><select id="guardRange"><option value="mid">10–30 cm or closer</option><option value="near">Under 10 cm only</option></select></div>
+        <div><label for="guardResp">Also</label><select id="guardResp"><option value="none">Stay put</option><option value="back">Back up ~0.5 s</option><option value="turn">Turn ~90°</option></select></div>
+        <div><label for="guardSound">Alarm sound</label><select id="guardSound"></select></div>
+        <div><label for="guardCooldown">Cooldown (s)</label><select id="guardCooldown"><option>3</option><option selected>5</option><option>10</option><option>20</option></select></div>
+      </div>
+      <div class="readout" style="margin-top:8px"><span>Triggers:</span> <strong id="guardCount">0</strong> <span> last:</span> <span id="guardLast">—</span></div>
+      <ul id="guardLog" class="event-list"></ul>
+    </div>
+
+    <div class="cm-mode" id="cmBox_clap">
+      <div class="row" style="justify-content:space-between"><strong>2. Clap commands</strong><button id="cmBtn_clap" type="button" class="primary" disabled>Start</button></div>
+      <div class="hint" id="cmSt_clap" style="text-align:left">Enables claps (0x1E) and runs an action for each clap count.</div>
+      <div class="grid two" id="clapMap" style="margin-top:8px"></div>
+      <div class="readout" style="margin-top:8px"><span>Last clap:</span> <strong id="clapLast">—</strong></div>
+    </div>
+
+    <div class="cm-mode" id="cmBox_gesture">
+      <div class="row" style="justify-content:space-between"><strong>3. Gesture driving</strong><button id="cmBtn_gesture" type="button" class="primary" disabled>Start</button></div>
+      <div class="hint" id="cmSt_gesture" style="text-align:left">Gesture mode on. Left/right swipe = turn ~90°, forward/back = drive ~1 s, hold = stop, center sweeps = spin.</div>
+      <div class="readout" style="margin-top:8px"><span>Last gesture:</span> <strong id="cmGestureLast">—</strong></div>
+    </div>
+
+    <div class="cm-mode" id="cmBox_routine">
+      <div class="row" style="justify-content:space-between"><strong>4. Routine builder</strong><span class="hint" id="cmSt_routine">Add steps, then Play or Loop.</span></div>
+      <ol id="rtSteps" class="rt-steps"></ol>
+      <div class="grid two" style="margin-top:8px">
+        <div><label for="rtType">Step</label><select id="rtType"></select></div>
+        <div id="rtNumWrap"><label for="rtNum" id="rtNumLabel">Value</label><input id="rtNum" type="number" step="0.1" value="1"></div>
+        <div id="rtSoundWrap" style="display:none"><label for="rtSound">Sound</label><select id="rtSound"></select></div>
+        <div id="rtColorWrap" style="display:none"><label for="rtColor">Color</label><input id="rtColor" type="color" value="#3ee0c5"></div>
+        <div id="rtHeadWrap" style="display:none"><label for="rtHead">Head LEDs</label>
+          <select id="rtHead"><option value="0,0,0,0">All off</option><option value="1,1,1,1">All on</option><option value="2,2,2,2">Slow blink</option><option value="3,3,3,3">Fast blink</option></select></div>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <button id="rtAddBtn" type="button">Add step</button>
+        <button id="rtClearBtn" type="button" class="ghost">Clear</button>
+        <button id="rtRecBtn" type="button" class="ghost" disabled>Record: off</button>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <button id="rtPlayBtn" type="button" class="primary" disabled>Play</button>
+        <button id="rtLoopBtn" type="button" disabled>Loop</button>
+        <button id="rtStopBtn" type="button" class="danger" disabled>Stop</button>
+      </div>
+      <div class="grid two" style="margin-top:8px">
+        <div><label for="rtName">Routine name</label><input id="rtName" type="text" placeholder="my routine"></div>
+        <div><label for="rtSaved">Saved routines</label><select id="rtSaved"><option value="">(none saved)</option></select></div>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <button id="rtSaveBtn" type="button">Save</button>
+        <button id="rtLoadBtn" type="button">Load</button>
+        <button id="rtDelBtn" type="button" class="ghost">Delete</button>
+        <button id="rtExportBtn" type="button" class="ghost">Export JSON</button>
+        <button id="rtImportBtn" type="button" class="ghost">Import JSON</button>
+      </div>
+      <textarea id="rtJson" rows="4" placeholder="Export fills this box. Paste routine JSON here and press Import."></textarea>
+    </div>
+
+    <div class="cm-mode" id="cmBox_shy">
+      <div class="row" style="justify-content:space-between"><strong>5. Shy / curious</strong><button id="cmBtn_shy" type="button" class="primary" disabled>Start</button></div>
+      <div class="hint" id="cmSt_shy" style="text-align:left">Radar on. Shy backs away; Curious inches forward. Idles with an occasional look-around turn.</div>
+      <div style="margin-top:8px"><label for="shyKind">Personality</label><select id="shyKind"><option value="shy">Shy</option><option value="curious">Curious</option></select></div>
+    </div>
+
+    <div class="cm-mode" id="cmBox_patrol">
+      <div class="row" style="justify-content:space-between"><strong>6. Patrol</strong><button id="cmBtn_patrol" type="button" class="primary" disabled>Start</button></div>
+      <div class="hint" id="cmSt_patrol" style="text-align:left">Radar on. Slows and turns away at 10–30 cm; stops, backs up and turns under 10 cm.</div>
+      <div class="grid two" style="margin-top:8px">
+        <div><label for="patrolPattern">Pattern</label><select id="patrolPattern"></select></div>
+        <div><label for="patrolSpeed">Speed (of the max above)</label><select id="patrolSpeed"></select></div>
+      </div>
+      <div class="readout" style="margin-top:8px"><span>Laps:</span> <strong id="patrolLaps">0</strong> <span> distance:</span> <strong id="patrolDist">—</strong></div>
+    </div>
+  </section>
+
   <section class="card" id="sensorCard">
     <div class="row" style="justify-content:space-between;align-items:flex-start">
       <strong>Live sensors</strong>
@@ -448,7 +556,7 @@ const UUID = {
   recvService: "0000ffe0" + BT_BASE,
   recvChar: "0000ffe4" + BT_BASE
 };
-const APP_VERSION = "v6";
+const APP_VERSION = "v7";
 function dbg(msg) {
   try {
     const el = document.getElementById("debugLog");
@@ -872,6 +980,195 @@ function encodeAsciiNotify(bytes) {
   return Uint8Array.from([...hex].map((c) => c.charCodeAt(0)));
 }
 
+// ---- v7 custom modes: pure helpers (unit-tested in check.mjs) ----
+const CUSTOM_MODES = {
+  guard:   { label: "Guard",           sense: 0x04, claps: false },
+  clap:    { label: "Clap commands",   sense: null, claps: true  },
+  gesture: { label: "Gesture driving", sense: 0x02, claps: false },
+  routine: { label: "Routine",         sense: null, claps: false },
+  shy:     { label: "Shy / curious",   sense: 0x04, claps: false },
+  patrol:  { label: "Patrol",          sense: 0x04, claps: false }
+};
+
+const SPEED_CAP_DEFAULT = 0.5;
+const SPEED_CAP_MIN = 0.1;
+const SPEED_CAP_MAX = 1;
+const TURN_MS90_DEFAULT = 800; // ms for a 90 degree spin at 50% speed (calibratable)
+const TURN_CAL_CAP = 0.5;
+
+function clampSpeedCap(v) {
+  const n = Number(v);
+  if (!isFinite(n)) return SPEED_CAP_DEFAULT;
+  return Math.min(SPEED_CAP_MAX, Math.max(SPEED_CAP_MIN, n));
+}
+
+/** Map a unit drive value (-1..1) to a capped value that still clears the encoder dead zone. */
+function scaleSpeed(v, cap) {
+  const n = Number(v);
+  if (!n || !isFinite(n)) return 0;
+  const c = clampSpeedCap(cap);
+  const mag = Math.min(1, Math.abs(n));
+  const eff = Math.min(c, Math.max(DEADZONE + 0.02, mag * c));
+  return n < 0 ? -eff : eff;
+}
+
+/** Time to spin `deg` degrees at the current speed cap (rate assumed proportional to speed). */
+function turnDurationMs(deg, ms90, cap) {
+  const c = clampSpeedCap(cap);
+  const base = Number(ms90) > 0 ? Number(ms90) : TURN_MS90_DEFAULT;
+  return Math.max(50, Math.round((Math.abs(Number(deg)) / 90) * base * TURN_CAL_CAP / c));
+}
+
+const STEP_TYPES = {
+  forward: { label: "Forward",    unit: "s", def: 1,   min: 0.1, max: 5,    step: 0.1 },
+  back:    { label: "Back",       unit: "s", def: 1,   min: 0.1, max: 5,    step: 0.1 },
+  left:    { label: "Turn left",  unit: "°", def: 90,  min: 5,   max: 720,  step: 5 },
+  right:   { label: "Turn right", unit: "°", def: 90,  min: 5,   max: 720,  step: 5 },
+  spin:    { label: "Spin",       unit: "°", def: 360, min: 90,  max: 1080, step: 5 },
+  sound:   { label: "Sound" },
+  chest:   { label: "Chest color" },
+  head:    { label: "Head LEDs" },
+  wait:    { label: "Wait",       unit: "s", def: 1,   min: 0.1, max: 30,   step: 0.1 }
+};
+const MAX_ROUTINE_STEPS = 200;
+
+function normalizeStep(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const type = String(raw.type);
+  const spec = STEP_TYPES[type];
+  if (!spec) return null;
+  if (type === "sound") {
+    const idx = Math.round(Number(raw.value));
+    if (!(idx >= 1 && idx <= 106)) return null;
+    return { type, value: idx };
+  }
+  if (type === "chest") {
+    const v = String(raw.value || "");
+    if (!/^#[0-9a-fA-F]{6}$/.test(v)) return null;
+    return { type, value: v.toLowerCase() };
+  }
+  if (type === "head") {
+    let parts = Array.isArray(raw.value) ? raw.value : String(raw.value).split(",");
+    parts = parts.map((n) => Math.round(Number(n)));
+    if (parts.length !== 4 || parts.some((n) => !(n >= 0 && n <= 3))) return null;
+    return { type, value: parts };
+  }
+  let n = Number(raw.value);
+  if (!isFinite(n)) n = spec.def;
+  n = Math.min(spec.max, Math.max(spec.min, n));
+  n = Math.round(n / spec.step) * spec.step;
+  n = Math.round(n * 100) / 100;
+  return { type, value: n };
+}
+
+function describeStep(step) {
+  const spec = STEP_TYPES[step.type];
+  if (!spec) return "?";
+  if (step.type === "sound") {
+    const found = SOUNDS.find((s) => s[0] === step.value);
+    return "Sound " + step.value + (found ? " (" + found[1] + ")" : "");
+  }
+  if (step.type === "chest") return "Chest color " + step.value;
+  if (step.type === "head") return "Head LEDs " + step.value.join(",");
+  return spec.label + " " + step.value + spec.unit;
+}
+
+function routineToJson(name, steps) {
+  return JSON.stringify({ format: "mip-routine", version: 1, name: String(name || ""), steps: steps }, null, 2);
+}
+
+/** Accepts {format,version,name,steps} or a bare array of steps. Throws on bad input. */
+function parseRoutineJson(text) {
+  let data;
+  try { data = JSON.parse(String(text)); } catch (e) { throw new Error("Not valid JSON: " + (e && e.message)); }
+  const rawSteps = Array.isArray(data) ? data : (data && data.steps);
+  if (!Array.isArray(rawSteps)) throw new Error("No steps array found");
+  if (!rawSteps.length) throw new Error("Routine has no steps");
+  if (rawSteps.length > MAX_ROUTINE_STEPS) throw new Error("Too many steps (max " + MAX_ROUTINE_STEPS + ")");
+  const steps = [];
+  rawSteps.forEach((s, i) => {
+    const n = normalizeStep(s);
+    if (!n) throw new Error("Step " + (i + 1) + " is not valid");
+    steps.push(n);
+  });
+  return { name: (!Array.isArray(data) && data && typeof data.name === "string") ? data.name : "", steps: steps };
+}
+
+/** Quantize a joystick sample to one of four timed-step directions (dominant axis). */
+function classifyDrive(forward, turn) {
+  const f = Number(forward) || 0;
+  const t = Number(turn) || 0;
+  if (Math.abs(f) < DEADZONE && Math.abs(t) < DEADZONE) return null;
+  if (Math.abs(f) >= Math.abs(t)) return f > 0 ? "forward" : "back";
+  return t > 0 ? "right" : "left";
+}
+
+/** Convert a recorded drive segment (direction + milliseconds) into a routine step. */
+function recordedStep(dir, ms, ms90, cap) {
+  if (dir === "forward" || dir === "back") {
+    return normalizeStep({ type: dir, value: Math.max(0.1, Math.round(ms / 100) / 10) });
+  }
+  if (dir === "left" || dir === "right") {
+    const per90 = turnDurationMs(90, ms90, cap);
+    const deg = Math.max(5, Math.round(((ms / per90) * 90) / 5) * 5);
+    return normalizeStep({ type: dir, value: deg });
+  }
+  return null;
+}
+
+const CLAP_ACTIONS = [
+  ["none", "Do nothing"],
+  ["spin", "Spin 360°"],
+  ["dance", "Short dance / wiggle"],
+  ["forward", "Drive forward ~1 s"],
+  ["back", "Drive back ~1 s"],
+  ["left", "Turn left 90°"],
+  ["right", "Turn right 90°"],
+  ["stop", "Stop"],
+  ["sound", "Play a happy sound"],
+  ["flash", "Flash chest LED"]
+];
+const CLAP_DEFAULTS = { 2: "spin", 3: "dance", 4: "forward", 5: "stop" };
+
+// Gesture Detect 0x0A payloads -> action
+const GESTURE_ACTIONS = {
+  0x0A: "left",      // Left swipe: turn about 90 degrees left
+  0x0B: "right",     // Right swipe: turn about 90 degrees right
+  0x0C: "spinLeft",  // Center sweep left
+  0x0D: "spin",      // Center sweep right
+  0x0E: "stop",      // Center hold
+  0x0F: "forward",   // Forward: ~1 s
+  0x10: "back"       // Back: ~1 s
+};
+
+const PATROL_PATTERNS = [
+  ["back_forth", "Back and forth"],
+  ["square", "Square"],
+  ["figure8", "Figure 8"],
+  ["wander", "Random wander"]
+];
+const PATROL_SPEEDS = [["0.35", "Slow"], ["0.6", "Medium"], ["0.9", "Fast"]];
+
+/** One lap of a patrol pattern as drive/turn segments. Times are before the speed cap is applied. */
+function patrolSegments(pattern, rnd) {
+  const r = typeof rnd === "function" ? rnd : Math.random;
+  const fwd = (ms) => ({ kind: "fwd", ms: ms });
+  const turn = (dir, deg) => ({ kind: "turn", dir: dir, deg: deg });
+  const out = [];
+  if (pattern === "square") {
+    for (let i = 0; i < 4; i++) { out.push(fwd(1500)); out.push(turn(1, 90)); }
+  } else if (pattern === "figure8") {
+    for (let i = 0; i < 8; i++) { out.push(fwd(500)); out.push(turn(1, 45)); }
+    for (let i = 0; i < 8; i++) { out.push(fwd(500)); out.push(turn(-1, 45)); }
+  } else if (pattern === "wander") {
+    out.push(turn(r() < 0.5 ? -1 : 1, Math.round((20 + r() * 140) / 5) * 5));
+    out.push(fwd(Math.round(800 + r() * 1700)));
+  } else {
+    out.push(fwd(2500)); out.push(turn(1, 180)); out.push(fwd(2500)); out.push(turn(1, 180));
+  }
+  return out;
+}
+
 const APP_MODE = 0x01;
 const GATT_CONNECT_TIMEOUT_MS = 6000;
 
@@ -921,7 +1218,10 @@ const MipProtocol = {
   encodeContinuousDrive, parseNotify, batteryVolts, hexColorToRgb,
   describeError, formatErrorLog, explainConnectError, isUserCancel, describeBluetoothSync,
   buildRequestDeviceOptions, isValidGameMode, isAppMode, formatCommandBytes, withTimeout,
-  GESTURES, RADAR_RANGE, weightDegrees, weightLabel, odometerCm, encodeAsciiNotify
+  GESTURES, RADAR_RANGE, weightDegrees, weightLabel, odometerCm, encodeAsciiNotify,
+  CUSTOM_MODES, SPEED_CAP_DEFAULT, clampSpeedCap, scaleSpeed, turnDurationMs, STEP_TYPES, normalizeStep,
+  describeStep, routineToJson, parseRoutineJson, classifyDrive, recordedStep, CLAP_ACTIONS, CLAP_DEFAULTS,
+  GESTURE_ACTIONS, PATROL_PATTERNS, patrolSegments
 };
 if (typeof globalThis !== "undefined") globalThis.MipProtocol = MipProtocol;
 
@@ -971,6 +1271,30 @@ function initUi() {
     hardwareText: ""
   };
 
+  const cm = {
+    active: null,        // id of the running custom mode, or null
+    gen: 0,              // bumps on every start/stop so old loops exit
+    starting: false,
+    prevSense: 0,
+    prevClap: false,
+    radar: 1,            // latest radar response (1 none, 2 = 10-30 cm, 3 = <10 cm)
+    timers: new Set(),
+    wakers: new Set(),
+    mo: { id: 0, vec: [0, 0], timer: null, moving: false },
+    cap: SPEED_CAP_DEFAULT,
+    ms90: TURN_MS90_DEFAULT,
+    steps: [],
+    rt: { idx: -1 },
+    recording: false,
+    rec: { dir: null, since: 0, lastEnd: 0 },
+    guard: null,
+    patrol: null,
+    msgs: {},
+    lastMsg: "No custom mode running."
+  };
+  state.queued = 0;
+  state.position = null;
+
   function setStatus(text, kind) {
     $("status").textContent = text;
     $("dot").className = "dot" + (kind ? " " + kind : "");
@@ -997,11 +1321,15 @@ function initUi() {
     ];
     for (const id of ids) { const el = $(id); if (el) el.disabled = !on; }
     updateConnectButtons();
+    updateCustomUi();
   }
 
   function enqueueWrite(task) {
+    state.queued++;
     const run = state.writeChain.then(task, task);
     state.writeChain = run.catch(() => {});
+    const dec = () => { state.queued--; };
+    run.then(dec, dec);
     return run;
   }
 
@@ -1082,6 +1410,7 @@ function initUi() {
       $("position").textContent = pos;
       const pb = $("panelBattery"); if (pb) pb.textContent = volts.toFixed(2) + " V";
       const po = $("panelOrient"); if (po) po.textContent = pos;
+      customOnStatus(bytes[2]);
       const low = volts < 4.0 ? "  (below official 4.0 V floor; a single 18650 can brown out)" : "";
       dbg("Battery " + volts.toFixed(2) + " V (raw 0x" + bytes[1].toString(16).toUpperCase() + "), position: " + pos + low);
     } else if (cmd === CMD.GET_VOLUME && bytes.length >= 2) {
@@ -1108,10 +1437,11 @@ function initUi() {
     } else if (cmd === CMD.GET_WEIGHT && bytes.length >= 2) {
       setWeightView(bytes[1]);
     } else if (cmd === CMD.READ_ODOMETER && bytes.length >= 5) {
-      const cm = odometerCm(bytes);
+      const odoCm = odometerCm(bytes);
       const el = $("odoOut");
-      if (el && cm != null) el.textContent = cm.toFixed(1) + " cm  (" + (cm / 100).toFixed(3) + " m)";
-      dbg("RX odometer " + formatCommandBytes(bytes) + (cm != null ? " = " + cm.toFixed(1) + " cm" : ""));
+      if (el && odoCm != null) el.textContent = odoCm.toFixed(1) + " cm  (" + (odoCm / 100).toFixed(3) + " m)";
+      dbg("RX odometer " + formatCommandBytes(bytes) + (odoCm != null ? " = " + odoCm.toFixed(1) + " cm" : ""));
+      if (odoCm != null) customOnOdo(odoCm);
     } else if (cmd === CMD.GESTURE_DETECT && bytes.length >= 2) {
       const name = GESTURES[bytes[1]] || ("0x" + bytes[1].toString(16));
       const g = $("gestureOut");
@@ -1119,10 +1449,12 @@ function initUi() {
       if (g) g.textContent = "Last gesture: " + name + " at " + ts;
       pushEvent("Gesture: " + name);
       dbg("RX gesture " + formatCommandBytes(bytes) + " (" + name + ")");
+      customOnGesture(bytes[1]);
     } else if (cmd === CMD.SET_GESTURE_RADAR && bytes.length >= 2) {
       const b = bytes[1];
       if (b === 0x01 || b === 0x03 || (b === 0x02 && state.senseMode === 0x04)) {
         setRadarView(b);
+        customOnRadar(b);
         dbg("RX radar " + formatCommandBytes(bytes) + " (" + ((RADAR_RANGE[b] && RADAR_RANGE[b].label) || b) + ")");
       } else {
         dbg("RX sense-mode echo " + formatCommandBytes(bytes));
@@ -1132,6 +1464,7 @@ function initUi() {
     } else if (cmd === CMD.CLAP_TIMES && bytes.length >= 2) {
       pushEvent("Clap × " + bytes[1]);
       dbg("RX clap " + formatCommandBytes(bytes));
+      customOnClap(bytes[1]);
     } else if (cmd === CMD.SHAKE_DETECTED) {
       pushEvent("Shake detected");
       dbg("RX shake " + formatCommandBytes(bytes));
@@ -1150,6 +1483,7 @@ function initUi() {
     state.driving = false;
     state.forward = 0;
     state.turn = 0;
+    recSample(0, 0);
   }
 
   async function stopRobot() {
@@ -1164,6 +1498,7 @@ function initUi() {
       send(CMD.STOP);
       return;
     }
+    recSample(state.forward, state.turn);
     const pkt = encodeContinuousDrive(state.forward, state.turn, state.crazy);
     send(pkt[0], pkt[1], pkt[2]);
   }
@@ -1193,7 +1528,7 @@ function initUi() {
     send(CMD.GET_WEIGHT);
     state.statusTimer = setInterval(() => {
       if (state.connected && isAppMode(state.chosenMode)) send(CMD.GET_STATUS);
-    }, 5000);
+    }, state.statusMs || 5000);
     state.weightTimer = setInterval(() => {
       if (state.connected && isAppMode(state.chosenMode)) send(CMD.GET_WEIGHT);
     }, 1000);
@@ -1206,7 +1541,7 @@ function initUi() {
   function setSensorControlsEnabled(on) {
     for (const id of ["senseMode", "odoReadBtn", "odoResetBtn", "clapEnable"]) {
       const el = $(id);
-      if (el) el.disabled = !on;
+      if (el) el.disabled = !on || (!!cm.active && (id === "senseMode" || id === "clapEnable"));
     }
   }
 
@@ -1232,9 +1567,12 @@ function initUi() {
         ? "Hold to drive. Release or press Stop to halt. On a keyboard, use WASD or arrow keys."
         : ("Joystick and background polling are off while the robot is in " + (GAME_MODES[mode] || ("mode " + mode)) + ". Switch back to App mode to drive. If the link dropped during the mode, this page will reconnect before sending App.");
     }
+    if (!app && cm.active) pauseCustom("firmware mode (" + (GAME_MODES[mode] || mode) + ")", { writes: false });
+    if (!app && cm.recording) toggleRecord(false);
     setSensorControlsEnabled(!!state.connected && app);
     if (!app) stopBackgroundWrites();
     else if (state.connected) startSensorPolling();
+    updateCustomUi();
   }
 
   function resetKnob() {
@@ -1262,7 +1600,7 @@ function initUi() {
 
   const stick = $("stick");
   stick.addEventListener("pointerdown", (ev) => {
-    if (!state.connected || !isAppMode(state.chosenMode)) return;
+    if (!state.connected || !isAppMode(state.chosenMode) || cm.active) return;
     state.pointerId = ev.pointerId;
     stick.setPointerCapture(ev.pointerId);
     setStickFromEvent(ev);
@@ -1298,7 +1636,7 @@ function initUi() {
     else startDriveLoop();
   }
   window.addEventListener("keydown", (ev) => {
-    if (!state.connected || !isAppMode(state.chosenMode)) return;
+    if (!state.connected || !isAppMode(state.chosenMode) || cm.active) return;
     if (["ArrowUp","ArrowDown","ArrowLeft","ArrowRight","KeyW","KeyA","KeyS","KeyD","Space"].includes(ev.code)) {
       ev.preventDefault();
     }
@@ -1518,6 +1856,9 @@ function initUi() {
     const last = state.lastTx;
     dbg("gattserverdisconnected after " + (age != null ? age + "ms since connect" : "unknown uptime") +
       "; last TX " + (last ? last.label + " (" + (Date.now() - last.at) + "ms ago)" : "none"));
+    pauseCustom("disconnected", { writes: false });
+    if (cm.recording) { recSample(0, 0); cm.recording = false; }
+    state.position = null;
     stopBackgroundWrites();
     state.server = null;
     state.writeChar = null;
@@ -1533,6 +1874,7 @@ function initUi() {
     ];
     for (const id of ids) { const el = $(id); if (el) el.disabled = true; }
     resetKnob();
+    updateCustomUi();
     if (state.userDisconnect) {
       setStatus("Disconnected", "");
       return;
@@ -1606,6 +1948,8 @@ function initUi() {
     dbg("Set mode requested: " + name + " (" + formatCommandBytes([CMD.SET_GAME_MODE, mode]) + ")");
 
     if (!isAppMode(mode)) {
+      await pauseCustom("switching to " + name, { sense: false });
+      if (cm.recording) await toggleRecord(false);
       state.chosenMode = mode;
       state.restoreAppOnConnect = false;
       stopBackgroundWrites();
@@ -1650,8 +1994,793 @@ function initUi() {
     }
   }
 
+  // ===================== v7 custom modes =====================
+  const TS = () => {
+    const s = (typeof window !== "undefined" && Number(window.__MIP_TIME_SCALE)) || 1;
+    return s > 0 ? s : 1;
+  };
+  const nowStr = () => new Date().toLocaleTimeString();
+  const cmCap = () => clampSpeedCap(cm.cap);
+  const alive = (gen) => cm.gen === gen && !!cm.active;
+  const rnd = (a, b) => a + Math.random() * (b - a);
+
+  function cmTrack(id) { cm.timers.add(id); return id; }
+  function cmClearTimers() {
+    for (const id of cm.timers) { clearInterval(id); clearTimeout(id); }
+    cm.timers.clear();
+  }
+
+  function cancelMotion() {
+    const was = cm.mo.moving;
+    cm.mo.id++;
+    cm.mo.vec = [0, 0];
+    if (cm.mo.timer) { clearInterval(cm.mo.timer); cm.mo.timer = null; }
+    cm.mo.moving = false;
+    if (was && state.connected && isAppMode(state.chosenMode)) send(CMD.STOP);
+    for (const w of Array.from(cm.wakers)) w();
+    cm.wakers.clear();
+  }
+
+  function cmSleep(ms) {
+    return new Promise((resolve) => {
+      let done = false;
+      let t = null;
+      const fin = () => { if (done) return; done = true; clearTimeout(t); cm.wakers.delete(fin); resolve(); };
+      t = setTimeout(fin, Math.max(0, ms / TS()));
+      cm.wakers.add(fin);
+    });
+  }
+
+  function cmDriveTick() {
+    if (!cm.active || !state.connected || !isAppMode(state.chosenMode)) { cancelMotion(); return; }
+    if (state.queued > 6) return; // keep the write queue from backing up
+    const cap = cmCap();
+    const pkt = encodeContinuousDrive(scaleSpeed(cm.mo.vec[0], cap), scaleSpeed(cm.mo.vec[1], cap), false);
+    send(pkt[0], pkt[1], pkt[2]);
+  }
+
+  /** Set the unit drive vector; 0x78 is re-sent every 50 ms until it is zeroed. */
+  function driveVec(f, t) {
+    const was = cm.mo.moving;
+    cm.mo.vec = [f, t];
+    if (!f && !t) {
+      if (cm.mo.timer) { clearInterval(cm.mo.timer); cm.mo.timer = null; }
+      cm.mo.moving = false;
+      if (was && state.connected && isAppMode(state.chosenMode)) send(CMD.STOP);
+      return;
+    }
+    cm.mo.moving = true;
+    if (!cm.mo.timer) {
+      cmDriveTick();
+      cm.mo.timer = setInterval(cmDriveTick, DRIVE_INTERVAL_MS);
+    }
+  }
+
+  async function moveFor(f, t, ms) {
+    const id = cm.mo.id;
+    driveVec(f, t);
+    await cmSleep(ms);
+    if (cm.mo.id !== id) return false;
+    driveVec(0, 0);
+    return true;
+  }
+  function turnBy(deg) { // positive = right, negative = left
+    return moveFor(0, deg >= 0 ? 1 : -1, turnDurationMs(deg, cm.ms90, cmCap()));
+  }
+
+  function restoreChest() {
+    if (!state.connected || !isAppMode(state.chosenMode)) return;
+    const [r, g, b] = hexColorToRgb($("chestColor").value);
+    send(CMD.SET_CHEST_LED, r, g, b);
+  }
+
+  // ---- sense / clap helpers (shared with the sensor panel) ----
+  function setSenseMode(v) {
+    state.senseMode = v;
+    cm.radar = 1;
+    const sel = $("senseMode");
+    if (sel) sel.value = String(v);
+    const names = { 0: "Off", 2: "Gesture", 4: "Radar" };
+    dbg("Set gesture/radar mode " + formatCommandBytes([CMD.SET_GESTURE_RADAR, v]) + " (" + (names[v] || v) + ")");
+    const box = $("radarIndicator");
+    if (v === 0) {
+      if (box) box.className = "radar-ind radar-off";
+      $("radarLabel").textContent = "Radar / gesture: off";
+      $("radarDetail").textContent = "Off by default in App mode";
+    } else {
+      if (box) box.className = "radar-ind radar-none";
+      $("radarLabel").textContent = v === 0x02 ? "Gesture mode on" : "Radar on";
+      $("radarDetail").textContent = v === 0x02 ? "Waiting for a gesture…" : "Waiting for a range reading…";
+    }
+    return send(CMD.SET_GESTURE_RADAR, v);
+  }
+  function setClapEnabled(on) {
+    state.clapEnabled = !!on;
+    const el = $("clapEnable");
+    if (el) el.checked = !!on;
+    dbg("Set clap enabled " + formatCommandBytes([CMD.SET_CLAP_ENABLED, on ? 0x01 : 0x00]));
+    return send(CMD.SET_CLAP_ENABLED, on ? 0x01 : 0x00);
+  }
+
+  // ---- UI helpers ----
+  function fillSoundSelect(el, def) {
+    if (!el || el.options.length) return;
+    for (const [idx, name] of SOUNDS) {
+      if (idx === 105) continue;
+      const o = document.createElement("option");
+      o.value = String(idx);
+      o.textContent = idx + ". " + name;
+      el.appendChild(o);
+    }
+    el.value = String(def);
+  }
+
+  function setModeStatus(id, text) {
+    cm.msgs[id] = text;
+    const el = $("cmSt_" + id);
+    if (el) el.textContent = text;
+    if (cm.active === id) cm.lastMsg = CUSTOM_MODES[id].label + ": " + text;
+    updateCustomUi();
+  }
+
+  function updateCustomUi() {
+    const can = !!state.connected && isAppMode(state.chosenMode);
+    for (const id of Object.keys(CUSTOM_MODES)) {
+      const running = cm.active === id;
+      const box = $("cmBox_" + id);
+      if (box) box.classList.toggle("running", running);
+      const btn = $("cmBtn_" + id);
+      if (btn) {
+        btn.textContent = running ? "Stop" : "Start";
+        btn.classList.toggle("danger", running);
+        btn.classList.toggle("primary", !running);
+        btn.disabled = !running && !can;
+      }
+    }
+    const rtRun = cm.active === "routine";
+    $("rtPlayBtn").disabled = !can;
+    $("rtLoopBtn").disabled = !can;
+    $("rtStopBtn").disabled = !rtRun;
+    $("rtRecBtn").disabled = !can || (!!cm.active && !cm.recording);
+    $("rtRecBtn").textContent = cm.recording ? "Record: ON" : "Record: off";
+    $("rtRecBtn").classList.toggle("active", cm.recording);
+    $("cmStatus").textContent = cm.active ? cm.lastMsg : (cm.recording ? "Recording joystick drives as routine steps…" : cm.lastMsg);
+    $("cmBadge").textContent = cm.active ? "running: " + CUSTOM_MODES[cm.active].label : (cm.recording ? "recording" : "idle");
+    const stickEl = $("stick");
+    if (stickEl) stickEl.classList.toggle("disabled", !can || !!cm.active);
+    for (const id of ["senseMode", "clapEnable"]) {
+      const el = $(id);
+      if (el) el.disabled = !can || !!cm.active;
+    }
+  }
+
+  // ---- start / stop / pause ----
+  async function startCustom(id, opts) {
+    const spec = CUSTOM_MODES[id];
+    if (!spec) return false;
+    if (cm.starting) { dbg("Custom mode start ignored: another start is in progress"); return false; }
+    const refuse = (msg) => {
+      cm.lastMsg = msg;
+      dbg("Custom mode " + id + " not started: " + msg);
+      updateCustomUi();
+      return false;
+    };
+    if (!state.connected) return refuse("not connected.");
+    if (!isAppMode(state.chosenMode)) return refuse("custom modes need App mode (0x76 0x01).");
+    if (state.position != null && state.position !== 0x02) {
+      return refuse("robot is not upright (" + (POSITIONS[state.position] || state.position) + "). Stand it up first.");
+    }
+    if (cm.recording) await toggleRecord(false);
+    cm.starting = true;
+    try {
+      const switching = !!cm.active;
+      if (switching) await stopCustom("switching to " + spec.label, { restore: false });
+      stopDriveLoop();
+      resetKnob();
+      keys.clear();
+      if (!switching) { cm.prevSense = state.senseMode; cm.prevClap = state.clapEnabled; }
+      cm.active = id;
+      cm.gen++;
+      const gen = cm.gen;
+      cm.radar = 1;
+      cm.lastMsg = spec.label + ": starting…";
+      dbg("Custom mode START: " + spec.label + (opts && opts.loop ? " (loop)" : "") + "; joystick drive loop stopped; previous sense mode " + cm.prevSense);
+      state.statusMs = 2000; // faster status polling so a fall is noticed quickly
+      startSensorPolling();
+      updateCustomUi();
+      if (spec.sense != null && state.senseMode !== spec.sense) await setSenseMode(spec.sense);
+      if (spec.claps && !state.clapEnabled) await setClapEnabled(true);
+      if (!alive(gen)) return false;
+      send(CMD.GET_STATUS);
+      if (id === "guard") startGuard(gen);
+      else if (id === "clap") startClap(gen);
+      else if (id === "gesture") startGesture(gen);
+      else if (id === "routine") runRoutine(gen, !!(opts && opts.loop));
+      else if (id === "shy") runShyCurious(gen);
+      else if (id === "patrol") runPatrol(gen);
+      return true;
+    } finally {
+      cm.starting = false;
+    }
+  }
+
+  /**
+   * Stop the running custom mode. Sends 0x77 and stop-sound (0x06 0x69) when the link is up and in App mode,
+   * then restores the previous sense / clap settings (writes only if still in App mode and connected).
+   * opts: writes=false (disconnect), sense=false (leaving App; skip sense writes), restore=false (switching modes).
+   */
+  async function stopCustom(reason, opts) {
+    const o = opts || {};
+    const id = cm.active;
+    if (!id) return false;
+    cm.gen++;
+    cm.active = null;
+    cm.rt.idx = -1;
+    cm.mo.moving = false; // the STOP below covers it
+    cancelMotion();
+    cmClearTimers();
+    const canWrite = o.writes !== false && state.connected && isAppMode(state.chosenMode);
+    dbg("Custom mode STOP: " + CUSTOM_MODES[id].label + " (" + reason + ")" + (canWrite ? "" : " [no writes]"));
+    cm.lastMsg = CUSTOM_MODES[id].label + " stopped: " + reason;
+    cm.msgs[id] = "Stopped: " + reason;
+    const stEl = $("cmSt_" + id);
+    if (stEl) stEl.textContent = "Stopped: " + reason;
+    if (o.paused) pushEvent("Custom mode paused: " + reason);
+    if (canWrite) {
+      await send(CMD.STOP);
+      await send(CMD.PLAY_SOUND, 105, 0);
+      if (id === "guard" || id === "shy") restoreChest();
+    }
+    if (o.restore !== false) {
+      const writeSense = canWrite && o.sense !== false;
+      if (state.senseMode !== cm.prevSense) {
+        if (writeSense) await setSenseMode(cm.prevSense);
+        else { state.senseMode = cm.prevSense; const sel = $("senseMode"); if (sel) sel.value = String(cm.prevSense); }
+      }
+      if (state.clapEnabled !== cm.prevClap) {
+        if (writeSense) await setClapEnabled(cm.prevClap);
+        else { state.clapEnabled = cm.prevClap; const c = $("clapEnable"); if (c) c.checked = cm.prevClap; }
+      }
+    }
+    if (!cm.active) {
+      state.statusMs = 5000;
+      if (state.connected && isAppMode(state.chosenMode)) startSensorPolling();
+    }
+    if (!o.keepUi) updateCustomUi();
+    return true;
+  }
+
+  async function stopAll() {
+    dbg("STOP ALL pressed");
+    const hadMode = !!cm.active;
+    if (cm.recording) await toggleRecord(false);
+    stopDriveLoop();
+    resetKnob();
+    if (hadMode) await stopCustom("STOP ALL");
+    else cancelMotion();
+    if (state.connected) {
+      await send(CMD.STOP);
+      await send(CMD.PLAY_SOUND, 105, 0);
+    }
+    cm.lastMsg = "STOP ALL: everything stopped.";
+    updateCustomUi();
+  }
+
+  function pauseCustom(reason, opts) {
+    if (!cm.active) return;
+    return stopCustom(reason, Object.assign({ paused: true }, opts || {}));
+  }
+
+  // ---- inbound hooks (called from handleNotify) ----
+  function customOnRadar(b) {
+    cm.radar = b;
+    if (cm.active === "guard") guardCheck();
+  }
+  function customOnStatus(pos) {
+    state.position = pos;
+    if (cm.active && pos !== 0x02) pauseCustom("fall / not upright (" + (POSITIONS[pos] || pos) + ")");
+  }
+  function customOnGesture(code) {
+    if (cm.active !== "gesture") return;
+    const act = GESTURE_ACTIONS[code];
+    const name = GESTURES[code] || ("0x" + code.toString(16));
+    $("cmGestureLast").textContent = name + " at " + nowStr() + " → " + (act || "ignored");
+    setModeStatus("gesture", "Last: " + name + " → " + (act || "ignored"));
+    if (act) runAction(act);
+  }
+  function customOnClap(n) {
+    if (cm.active !== "clap") return;
+    const sel = $("clapAct" + n);
+    const act = sel ? sel.value : "none";
+    const label = (CLAP_ACTIONS.find((a) => a[0] === act) || [0, act])[1];
+    const text = n + " clap" + (n === 1 ? "" : "s") + " at " + nowStr() + " → " + (sel ? label : "no action set for this count");
+    $("clapLast").textContent = text;
+    setModeStatus("clap", "Last: " + text);
+    if (sel) runAction(act);
+  }
+  function customOnOdo(cmVal) {
+    state.odoCm = cmVal;
+    const p = cm.patrol;
+    if (cm.active === "patrol" && p) {
+      if (p.baseOdo == null) p.baseOdo = cmVal;
+      const d = Math.max(0, cmVal - p.baseOdo);
+      $("patrolDist").textContent = d.toFixed(0) + " cm (" + (d / 100).toFixed(2) + " m)";
+    }
+  }
+
+  // ---- shared actions (clap and gesture modes) ----
+  async function runAction(name) {
+    const gen = cm.gen;
+    cancelMotion();
+    try {
+      switch (name) {
+        case "spin": await turnBy(360); break;
+        case "spinLeft": await turnBy(-360); break;
+        case "forward": await moveFor(1, 0, 1000); break;
+        case "back": await moveFor(-1, 0, 1000); break;
+        case "left": await turnBy(-90); break;
+        case "right": await turnBy(90); break;
+        case "stop": await send(CMD.STOP); break;
+        case "sound": await send(CMD.PLAY_SOUND, 93, 0); break;
+        case "flash":
+          await send(CMD.FLASH_CHEST_LED, 0, 255, 0, 10, 10);
+          cmTrack(setTimeout(restoreChest, 2000 / TS()));
+          break;
+        case "dance": {
+          await send(CMD.PLAY_SOUND, 76, 0);
+          for (let i = 0; i < 3; i++) {
+            if (!(await moveFor(0, 1, 250))) return;
+            if (!(await moveFor(0, -1, 250))) return;
+            if (!(await moveFor(1, 0, 200))) return;
+            if (!(await moveFor(-1, 0, 200))) return;
+          }
+          break;
+        }
+        default: break;
+      }
+    } catch (err) {
+      dbg("Action error: " + formatErrorLog(err));
+    }
+    if (cm.gen !== gen) return;
+  }
+
+  // ---- 1. Guard ----
+  function startGuard(gen) {
+    const g = cm.guard = { armed: false, count: 0, last: 0, logs: [] };
+    $("guardCount").textContent = "0";
+    $("guardLast").textContent = "—";
+    $("guardLog").innerHTML = "";
+    let left = 5;
+    setModeStatus("guard", "Arming in " + left + " s… stay clear");
+    cmTrack(setInterval(() => {
+      if (!alive(gen)) return;
+      left--;
+      if (left > 0) { setModeStatus("guard", "Arming in " + left + " s… stay clear"); return; }
+      g.armed = true;
+      setModeStatus("guard", "ARMED. Watching for anything within 30 cm.");
+      dbg("Guard armed");
+      guardCheck();
+    }, 1000 / TS()));
+    cmTrack(setInterval(guardCheck, 250));
+  }
+
+  function guardCheck() {
+    const g = cm.guard;
+    if (cm.active !== "guard" || !g || !g.armed) return;
+    const range = cm.radar;
+    const trig = $("guardRange").value === "near" ? range === 3 : range >= 2;
+    if (!trig) return;
+    const cooldownMs = (parseInt($("guardCooldown").value, 10) || 5) * 1000 / TS();
+    if (g.last && Date.now() - g.last < cooldownMs) return;
+    g.last = Date.now();
+    g.count++;
+    const stamp = nowStr();
+    const rangeText = range === 3 ? "under 10 cm" : "10–30 cm";
+    const line = "#" + g.count + " at " + stamp + " (" + rangeText + ")";
+    g.logs.unshift(line);
+    if (g.logs.length > 6) g.logs.pop();
+    $("guardCount").textContent = String(g.count);
+    $("guardLast").textContent = stamp;
+    $("guardLog").innerHTML = g.logs.map((l) => "<li>" + l + "</li>").join("");
+    dbg("Guard trigger " + line);
+    pushEvent("Guard trigger #" + g.count);
+    setModeStatus("guard", "TRIGGERED " + line + ". Cooldown " + (cooldownMs * TS() / 1000) + " s.");
+    guardReact(cm.gen);
+  }
+
+  async function guardReact(gen) {
+    const sound = parseInt($("guardSound").value, 10) || 54;
+    const resp = $("guardResp").value;
+    send(CMD.FLASH_CHEST_LED, 255, 0, 0, 10, 10);
+    send(CMD.PLAY_SOUND, sound, 0);
+    cmTrack(setTimeout(() => { if (alive(gen)) restoreChest(); }, 2000 / TS()));
+    cancelMotion();
+    if (resp === "back") await moveFor(-1, 0, 500);
+    else if (resp === "turn") await turnBy(90);
+  }
+
+  // ---- 2 / 3. Clap and gesture ----
+  function startClap(gen) {
+    setModeStatus("clap", "Listening for claps. 2 = " + $("clapAct2").selectedOptions[0].textContent + ", 3 = " + $("clapAct3").selectedOptions[0].textContent + ", 4 = " + $("clapAct4").selectedOptions[0].textContent + ", 5 = " + $("clapAct5").selectedOptions[0].textContent + ".");
+  }
+  function startGesture(gen) {
+    $("cmGestureLast").textContent = "—";
+    setModeStatus("gesture", "Gesture mode on. Wave a hand in front of the robot.");
+  }
+
+  // ---- 4. Routine builder ----
+  function renderSteps() {
+    const ol = $("rtSteps");
+    if (!ol) return;
+    ol.innerHTML = "";
+    cm.steps.forEach((s, i) => {
+      const li = document.createElement("li");
+      if (i === cm.rt.idx) li.className = "current";
+      li.appendChild(document.createTextNode(describeStep(s) + " "));
+      const mk = (label, title, fn, dis) => {
+        const b = document.createElement("button");
+        b.type = "button"; b.textContent = label; b.title = title; b.disabled = !!dis;
+        b.className = "ghost rt-" + title.toLowerCase().replace(/\s+/g, "-");
+        b.addEventListener("click", fn);
+        li.appendChild(b);
+      };
+      mk("↑", "Move up", () => moveStep(i, -1), i === 0);
+      mk("↓", "Move down", () => moveStep(i, 1), i === cm.steps.length - 1);
+      mk("✕", "Remove", () => { cm.steps.splice(i, 1); renderSteps(); });
+      ol.appendChild(li);
+    });
+    if (!cm.steps.length) ol.innerHTML = "<li style=\"list-style:none;color:var(--muted)\">No steps yet</li>";
+  }
+  function moveStep(i, d) {
+    const j = i + d;
+    if (j < 0 || j >= cm.steps.length) return;
+    const t = cm.steps[i]; cm.steps[i] = cm.steps[j]; cm.steps[j] = t;
+    renderSteps();
+  }
+  function syncStepForm() {
+    const type = $("rtType").value;
+    const spec = STEP_TYPES[type];
+    const numeric = !!spec.unit;
+    $("rtNumWrap").style.display = numeric ? "" : "none";
+    $("rtSoundWrap").style.display = type === "sound" ? "" : "none";
+    $("rtColorWrap").style.display = type === "chest" ? "" : "none";
+    $("rtHeadWrap").style.display = type === "head" ? "" : "none";
+    if (numeric) {
+      $("rtNumLabel").textContent = spec.label + " (" + spec.unit + ")";
+      $("rtNum").min = spec.min; $("rtNum").max = spec.max; $("rtNum").step = spec.step; $("rtNum").value = spec.def;
+    }
+  }
+  function addStepFromForm() {
+    const type = $("rtType").value;
+    let value;
+    if (type === "sound") value = $("rtSound").value;
+    else if (type === "chest") value = $("rtColor").value;
+    else if (type === "head") value = $("rtHead").value;
+    else value = $("rtNum").value;
+    const step = normalizeStep({ type: type, value: value });
+    if (!step) { dbg("Routine: invalid step ignored"); return; }
+    if (cm.steps.length >= MAX_ROUTINE_STEPS) { dbg("Routine: step limit reached"); return; }
+    cm.steps.push(step);
+    renderSteps();
+  }
+
+  async function execStep(step) {
+    const v = step.value;
+    switch (step.type) {
+      case "forward": await moveFor(1, 0, v * 1000); break;
+      case "back": await moveFor(-1, 0, v * 1000); break;
+      case "left": await turnBy(-v); break;
+      case "right": await turnBy(v); break;
+      case "spin": await turnBy(v); break;
+      case "wait": await cmSleep(v * 1000); break;
+      case "sound": await send(CMD.PLAY_SOUND, v, 0); break;
+      case "chest": { const [r, g, b] = hexColorToRgb(v); await send(CMD.SET_CHEST_LED, r, g, b); break; }
+      case "head": await send(CMD.SET_HEAD_LED, v[0], v[1], v[2], v[3]); break;
+      default: break;
+    }
+  }
+
+  async function runRoutine(gen, loop) {
+    const steps = cm.steps.slice();
+    if (!steps.length) {
+      setModeStatus("routine", "Nothing to play. Add steps first.");
+      await stopCustom("no steps");
+      return;
+    }
+    let pass = 0;
+    do {
+      pass++;
+      for (let i = 0; i < steps.length; i++) {
+        if (!alive(gen)) return;
+        cm.rt.idx = i;
+        renderSteps();
+        setModeStatus("routine", (loop ? "Looping" : "Playing") + " step " + (i + 1) + "/" + steps.length + ": " + describeStep(steps[i]) + (loop ? " (pass " + pass + ")" : ""));
+        await execStep(steps[i]);
+      }
+    } while (loop && alive(gen));
+    if (alive(gen)) {
+      cm.rt.idx = -1;
+      renderSteps();
+      await stopCustom("routine finished");
+    }
+  }
+
+  // record joystick drives as timed steps
+  async function toggleRecord(force) {
+    const want = typeof force === "boolean" ? force : !cm.recording;
+    if (want === cm.recording) return;
+    if (want) {
+      if (!state.connected || !isAppMode(state.chosenMode)) { cm.lastMsg = "Record needs a connection in App mode."; updateCustomUi(); return; }
+      if (cm.active) { cm.lastMsg = "Stop the running custom mode before recording."; updateCustomUi(); return; }
+      cm.recording = true;
+      cm.rec = { dir: null, since: 0, lastEnd: 0 };
+      dbg("Routine recording started (joystick drives become timed steps)");
+    } else {
+      recSample(0, 0);
+      cm.recording = false;
+      dbg("Routine recording stopped; " + cm.steps.length + " steps in routine");
+    }
+    updateCustomUi();
+  }
+  function recSample(f, t) {
+    if (!cm.recording) return;
+    const dir = classifyDrive(f, t);
+    const now = Date.now();
+    if (dir === cm.rec.dir) return;
+    if (cm.rec.dir && now - cm.rec.since >= 100) {
+      const step = recordedStep(cm.rec.dir, now - cm.rec.since, cm.ms90, cmCap());
+      if (step && cm.steps.length < MAX_ROUTINE_STEPS) cm.steps.push(step);
+      cm.rec.lastEnd = now;
+      renderSteps();
+    }
+    if (dir && cm.rec.lastEnd && now - cm.rec.lastEnd >= 500 && cm.steps.length < MAX_ROUTINE_STEPS) {
+      const gap = normalizeStep({ type: "wait", value: Math.round((now - cm.rec.lastEnd) / 100) / 10 });
+      if (gap) { cm.steps.push(gap); renderSteps(); }
+    }
+    cm.rec.dir = dir;
+    cm.rec.since = now;
+  }
+
+  // saved routines (localStorage; may be unavailable in some browsers)
+  const RT_KEY = "mipRoutines";
+  function loadSaved() {
+    try { return JSON.parse(localStorage.getItem(RT_KEY) || "{}") || {}; } catch (e) { return {}; }
+  }
+  function storeSaved(obj) {
+    try { localStorage.setItem(RT_KEY, JSON.stringify(obj)); return true; } catch (e) { dbg("localStorage unavailable: " + formatErrorLog(e)); return false; }
+  }
+  function refreshSaved(selectName) {
+    const saved = loadSaved();
+    const names = Object.keys(saved).sort();
+    const sel = $("rtSaved");
+    sel.innerHTML = "";
+    if (!names.length) {
+      const o = document.createElement("option"); o.value = ""; o.textContent = "(none saved)"; sel.appendChild(o);
+      return;
+    }
+    for (const n of names) { const o = document.createElement("option"); o.value = n; o.textContent = n; sel.appendChild(o); }
+    if (selectName && saved[selectName]) sel.value = selectName;
+  }
+
+  // ---- 5. Shy / curious ----
+  async function runShyCurious(gen) {
+    let kind = $("shyKind").value;
+    let last = 0, revStart = 0, pulseT0 = 0, lastSound = 0, lastHappy = 0;
+    let nextLook = Date.now() + rnd(5000, 9000) / TS();
+    const st = (t) => setModeStatus("shy", (kind === "shy" ? "Shy: " : "Curious: ") + t);
+    st("looking around…");
+    while (alive(gen) && cm.active === "shy") {
+      const k = $("shyKind").value;
+      if (k !== kind) { kind = k; last = 0; driveVec(0, 0); st("switched personality"); }
+      const r = cm.radar;
+      const now = Date.now();
+      if (kind === "shy") {
+        if (r !== last) {
+          last = r;
+          if (r === 3) { driveVec(-1, 0); revStart = now; st("too close! backing away fast"); }
+          else if (r === 2) {
+            driveVec(-0.4, 0); revStart = now;
+            if (now - lastSound > 3000 / TS()) { lastSound = now; send(CMD.PLAY_SOUND, 86, 0); }
+            st("nervous, backing up slowly");
+          } else { driveVec(0, 0); revStart = 0; st("nothing near. looking around"); nextLook = now + rnd(4000, 8000) / TS(); }
+        }
+        if (revStart && now - revStart > 3000 / TS()) {
+          driveVec(0, 0); revStart = 0;
+          st("backed up as far as allowed (no rear sensors). holding");
+        }
+      } else {
+        if (r !== last) {
+          last = r;
+          if (r === 3) {
+            driveVec(0, 0);
+            if (now - lastHappy > 4000 / TS()) {
+              lastHappy = now;
+              send(CMD.PLAY_SOUND, 93, 0);
+              send(CMD.SET_CHEST_LED, 0, 255, 0);
+              send(CMD.SET_HEAD_LED, 3, 3, 3, 3);
+              cmTrack(setTimeout(() => {
+                if (!alive(gen)) return;
+                restoreChest();
+                const parts = $("headLed").value.split(",").map((n) => parseInt(n, 10));
+                send(CMD.SET_HEAD_LED, parts[0], parts[1], parts[2], parts[3]);
+              }, 2500 / TS()));
+            }
+            st("so close! happy");
+          } else if (r === 2) { pulseT0 = now; st("something interesting. inching forward"); }
+          else { driveVec(0, 0); st("nothing near. looking around"); nextLook = now + rnd(4000, 8000) / TS(); }
+        }
+        if (r === 2) {
+          const phase = ((now - pulseT0) * TS()) % 700;
+          driveVec(phase < 250 ? 0.4 : 0, 0);
+        }
+      }
+      if (r === 1 && now >= nextLook) {
+        await turnBy((Math.random() < 0.5 ? -1 : 1) * Math.round(rnd(20, 45)));
+        nextLook = Date.now() + rnd(5000, 9000) / TS();
+        continue;
+      }
+      await cmSleep(100);
+    }
+  }
+
+  // ---- 6. Patrol ----
+  async function patrolForward(gen, ms, spd) {
+    const p = cm.patrol;
+    const id = cm.mo.id;
+    const end = Date.now() + ms / TS();
+    let slowed = false;
+    driveVec(spd, 0);
+    while (alive(gen) && cm.mo.id === id && Date.now() < end) {
+      const r = cm.radar;
+      if (r === 3) {
+        driveVec(0, 0);
+        setModeStatus("patrol", "Obstacle under 10 cm. backing up and turning");
+        await moveFor(-1, 0, 600);
+        if (!alive(gen)) return;
+        await turnBy(p.side * 120);
+        p.side = -p.side;
+        return;
+      }
+      if (r === 2) {
+        if (!slowed) { slowed = true; driveVec(spd * 0.4, 0); setModeStatus("patrol", "Something at 10–30 cm. slowing and turning away"); }
+        await cmSleep(300);
+        if (!alive(gen) || cm.mo.id !== id) return;
+        if (cm.radar === 3) continue;
+        if (cm.radar === 2) {
+          driveVec(0, 0);
+          await turnBy(p.side * 70);
+          p.side = -p.side;
+          return;
+        }
+        continue;
+      }
+      if (slowed) { slowed = false; driveVec(spd, 0); }
+      await cmSleep(50);
+    }
+    if (alive(gen) && cm.mo.id === id) driveVec(0, 0);
+  }
+
+  async function runPatrol(gen) {
+    const p = cm.patrol = { laps: 0, side: 1, baseOdo: null };
+    $("patrolLaps").textContent = "0";
+    $("patrolDist").textContent = "—";
+    send(CMD.READ_ODOMETER);
+    cmTrack(setInterval(() => { if (alive(gen)) send(CMD.READ_ODOMETER); }, 2000 / TS()));
+    while (alive(gen)) {
+      const pattern = $("patrolPattern").value;
+      const spd = Number($("patrolSpeed").value) || 0.35;
+      const label = (PATROL_PATTERNS.find((x) => x[0] === pattern) || [0, pattern])[1];
+      setModeStatus("patrol", label + ": lap " + (p.laps + 1));
+      for (const seg of patrolSegments(pattern, Math.random)) {
+        if (!alive(gen)) return;
+        if (seg.kind === "turn") await turnBy(seg.dir * seg.deg);
+        else await patrolForward(gen, seg.ms, spd);
+      }
+      if (!alive(gen)) return;
+      p.laps++;
+      $("patrolLaps").textContent = String(p.laps);
+      await cmSleep(150);
+    }
+  }
+
+  // ---- wiring ----
+  function initCustomUi() {
+    fillSoundSelect($("guardSound"), 54);
+    fillSoundSelect($("rtSound"), 29);
+    const typeSel = $("rtType");
+    for (const [k, spec] of Object.entries(STEP_TYPES)) {
+      const o = document.createElement("option"); o.value = k; o.textContent = spec.label; typeSel.appendChild(o);
+    }
+    syncStepForm();
+    typeSel.addEventListener("change", syncStepForm);
+    const clapMap = $("clapMap");
+    for (const n of [2, 3, 4, 5]) {
+      const wrap = document.createElement("div");
+      const lab = document.createElement("label"); lab.setAttribute("for", "clapAct" + n); lab.textContent = n + " claps";
+      const sel = document.createElement("select"); sel.id = "clapAct" + n;
+      for (const [v, t] of CLAP_ACTIONS) { const o = document.createElement("option"); o.value = v; o.textContent = t; sel.appendChild(o); }
+      sel.value = CLAP_DEFAULTS[n];
+      wrap.appendChild(lab); wrap.appendChild(sel); clapMap.appendChild(wrap);
+    }
+    for (const [v, t] of PATROL_PATTERNS) { const o = document.createElement("option"); o.value = v; o.textContent = t; $("patrolPattern").appendChild(o); }
+    for (const [v, t] of PATROL_SPEEDS) { const o = document.createElement("option"); o.value = v; o.textContent = t; $("patrolSpeed").appendChild(o); }
+    $("patrolSpeed").value = "0.35";
+    renderSteps();
+    refreshSaved();
+
+    for (const id of ["guard", "clap", "gesture", "shy", "patrol"]) {
+      $("cmBtn_" + id).addEventListener("click", () => {
+        if (cm.active === id) stopCustom("stopped by user");
+        else startCustom(id);
+      });
+    }
+    $("rtPlayBtn").addEventListener("click", () => startCustom("routine", { loop: false }));
+    $("rtLoopBtn").addEventListener("click", () => startCustom("routine", { loop: true }));
+    $("rtStopBtn").addEventListener("click", () => { if (cm.active === "routine") stopCustom("stopped by user"); });
+    $("cmStopAllBtn").addEventListener("click", stopAll);
+    $("rtAddBtn").addEventListener("click", addStepFromForm);
+    $("rtClearBtn").addEventListener("click", () => { cm.steps = []; renderSteps(); });
+    $("rtRecBtn").addEventListener("click", () => toggleRecord());
+    $("cmSpeed").addEventListener("input", () => {
+      cm.cap = clampSpeedCap(parseInt($("cmSpeed").value, 10) / 100);
+      $("cmSpeedOut").textContent = Math.round(cm.cap * 100) + "%";
+    });
+    $("cmTurnCal").addEventListener("input", () => {
+      cm.ms90 = parseInt($("cmTurnCal").value, 10) || TURN_MS90_DEFAULT;
+      $("cmTurnCalOut").textContent = String(cm.ms90);
+    });
+    $("rtSaveBtn").addEventListener("click", () => {
+      const name = ($("rtName").value || "").trim();
+      if (!name) { cm.lastMsg = "Enter a routine name to save."; updateCustomUi(); return; }
+      if (!cm.steps.length) { cm.lastMsg = "Add some steps before saving."; updateCustomUi(); return; }
+      const saved = loadSaved();
+      saved[name] = cm.steps.slice();
+      if (storeSaved(saved)) { refreshSaved(name); cm.lastMsg = "Saved routine “" + name + "” (" + cm.steps.length + " steps)."; dbg(cm.lastMsg); }
+      updateCustomUi();
+    });
+    $("rtLoadBtn").addEventListener("click", () => {
+      const name = $("rtSaved").value;
+      const saved = loadSaved();
+      if (!name || !saved[name]) return;
+      cm.steps = saved[name].map(normalizeStep).filter(Boolean);
+      $("rtName").value = name;
+      renderSteps();
+      cm.lastMsg = "Loaded routine “" + name + "”.";
+      updateCustomUi();
+    });
+    $("rtDelBtn").addEventListener("click", () => {
+      const name = $("rtSaved").value;
+      if (!name) return;
+      if (typeof window.confirm === "function" && !window.confirm("Delete saved routine “" + name + "”?")) return;
+      const saved = loadSaved();
+      delete saved[name];
+      storeSaved(saved);
+      refreshSaved();
+    });
+    $("rtExportBtn").addEventListener("click", () => {
+      $("rtJson").value = routineToJson($("rtName").value.trim(), cm.steps);
+    });
+    $("rtImportBtn").addEventListener("click", () => {
+      try {
+        const r = parseRoutineJson($("rtJson").value);
+        cm.steps = r.steps;
+        if (r.name) $("rtName").value = r.name;
+        renderSteps();
+        cm.lastMsg = "Imported " + r.steps.length + " steps.";
+      } catch (e) {
+        cm.lastMsg = "Import failed: " + (e && e.message ? e.message : e);
+        dbg(cm.lastMsg);
+      }
+      updateCustomUi();
+    });
+    updateCustomUi();
+  }
+
+  initCustomUi();
+
   if (typeof window !== "undefined") {
     window.__mipConnect = connect;
+    window.__mipCustomState = () => ({ active: cm.active, starting: cm.starting, radar: cm.radar, gen: cm.gen });
     window.__mipSetGameMode = setGameModeFromUser;
   }
   $("connectBtn").addEventListener("click", () => connect({ acceptAll: false }));
@@ -1709,26 +2838,7 @@ function initUi() {
   });
   $("senseMode").addEventListener("change", () => {
     const v = parseInt($("senseMode").value, 10);
-    state.senseMode = (v === 0x02 || v === 0x04) ? v : 0;
-    const names = { 0: "Off", 2: "Gesture", 4: "Radar" };
-    dbg("Set gesture/radar mode " + formatCommandBytes([CMD.SET_GESTURE_RADAR, state.senseMode]) + " (" + (names[state.senseMode] || state.senseMode) + ")");
-    if (state.senseMode === 0) {
-      const box = $("radarIndicator");
-      if (box) box.className = "radar-ind radar-off";
-      if ($("radarLabel")) $("radarLabel").textContent = "Radar / gesture: off";
-      if ($("radarDetail")) $("radarDetail").textContent = "Off by default in App mode";
-    } else if (state.senseMode === 0x02) {
-      if ($("radarLabel")) $("radarLabel").textContent = "Gesture mode on";
-      if ($("radarDetail")) $("radarDetail").textContent = "Waiting for a gesture…";
-      const box = $("radarIndicator");
-      if (box) box.className = "radar-ind radar-none";
-    } else {
-      if ($("radarLabel")) $("radarLabel").textContent = "Radar on";
-      if ($("radarDetail")) $("radarDetail").textContent = "Waiting for a range reading…";
-      const box = $("radarIndicator");
-      if (box) box.className = "radar-ind radar-none";
-    }
-    send(CMD.SET_GESTURE_RADAR, state.senseMode);
+    setSenseMode((v === 0x02 || v === 0x04) ? v : 0);
   });
   $("odoReadBtn").addEventListener("click", () => send(CMD.READ_ODOMETER));
   $("odoResetBtn").addEventListener("click", () => {
@@ -1740,9 +2850,7 @@ function initUi() {
     }
   });
   $("clapEnable").addEventListener("change", () => {
-    state.clapEnabled = !!$("clapEnable").checked;
-    dbg("Set clap enabled " + formatCommandBytes([CMD.SET_CLAP_ENABLED, state.clapEnabled ? 0x01 : 0x00]));
-    send(CMD.SET_CLAP_ENABLED, state.clapEnabled ? 0x01 : 0x00);
+    setClapEnabled(!!$("clapEnable").checked);
   });
 
   setConnected(false);

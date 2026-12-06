@@ -5,7 +5,19 @@ A single-page controller for Nathan’s WowWee CoderMIP (same BLE protocol as th
 This is an unofficial page. It is not affiliated with WowWee.
 
 Live page: <https://nmus999.github.io/mip-controller/>  
-Current app version: **v5**. Cache-bust: <https://nmus999.github.io/mip-controller/?v=5>
+Current app version: **v6**. Cache-bust: <https://nmus999.github.io/mip-controller/?v=6>
+
+## v6 notes
+
+- Live sensor panel sits above the debug log (the log stays at the bottom).
+- Radar / gesture toggle uses official Set Gesture Radar Mode `0x0C` with `0x00` off, `0x02` gesture, `0x04` radar. Radar responses `0x0C` (`0x01` none, `0x02` 10–30 cm, `0x03` under 10 cm) show as a large colored indicator. Gesture events `0x0A` (left, right, sweep left/right, hold, forward, back) show with a timestamp. Setting App mode cancels gesture/radar, so the page re-sends the last non-off choice after it sets App. Both default to off in App mode.
+- Outbound `0x0C 0x02` (set gesture) and inbound `0x0C 0x02` (radar mid-range) share a byte. Mid-range is shown only while the page is in Radar mode (`0x04`); `0x01` and `0x03` are always treated as radar range.
+- Weight is polled with `0x81` about once a second while connected in App mode. The byte is signed degrees (`0xD3..0xFF` = −45..−1° front, `0x00..0x2D` = 0..+45° back).
+- Odometer Read (`0x85`, 4-byte big-endian / 48.5 = cm) and Reset (`0x86`, confirm dialog).
+- Orientation and battery come from status `0x79`, requested about every 5 seconds in App mode, and unsolicited updates are shown on the panel.
+- Clap counts `0x1D` and shakes `0x1A` appear in a short event list. Enable claps (`0x1E 0x01`) because clap detect is disabled after an app connect.
+- On connect the page also reads software `0x14` and hardware `0x19` for a small Robot info line.
+- All of this polling goes through the existing serialized write queue, pauses in non-App modes and while disconnected, and stays light beside the 50 ms drive loop. Unknown notify payloads are logged as raw RX bytes.
 
 ## v5 notes
 
@@ -84,8 +96,12 @@ Once there is an `https://…` URL, open it in Bluefy, allow Bluetooth, then Con
 | Play / stop sound | Play Sound `0x06` | Indexes 1–106; **105 stops playback** |
 | Game mode | Set Game Mode `0x76` | Switch back to **App** (`0x01`) before driving |
 | Sleep | `0xFA` | Asks first. Powers down Bluetooth until you wake the robot |
+| Radar / gesture toggle | Set Gesture Radar Mode `0x0C` | `0x00` off, `0x02` gesture, `0x04` radar. App mode clears this, then the page re-sends it |
+| Weight / tilt | Get Weight `0x81` | Polled ~1 s in App mode; signed degrees |
+| Odometer | Read `0x85` / Reset `0x86` | 4-byte big-endian / 48.5 = cm. Reset asks first |
+| Enable claps | `0x1E` | Needed after an app connect; events arrive as `0x1D` / shake `0x1A` |
 
-On connect the page sets **App** mode (`0x76 0x01`) so gesture/radar mode does not fight the joystick, then requests status, volume, mode, firmware, and the chest LED color.
+On connect the page sets **App** mode (`0x76 0x01`) so gesture/radar mode does not fight the joystick, then requests status, volume, mode, firmware, hardware, and the chest LED color. If you had radar, gesture, or clap-detect enabled, those are re-sent after App because the robot clears them.
 
 ## Protocol sources (verified, not invented)
 
@@ -116,6 +132,8 @@ Tested on the box, without a robot:
 - Notification parsing (ASCII hex and raw binary)
 - Battery voltage mapping
 - The HTML loads as a document with the expected controls
+- Sensor decoding (weight degrees, odometer cm, ASCII-hex and raw notifies)
+- Headless Chrome harness with mocked FFE4 notifications
 
 Not tested, because there is no robot on this machine:
 

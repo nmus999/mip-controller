@@ -86,7 +86,22 @@ const mockSource = () => {
     }
     writeValue(buf) { return this._write(buf, "writeValue"); }
     writeValueWithoutResponse(buf) { return this._write(buf, "writeValueWithoutResponse"); }
-    addEventListener() {}
+    addEventListener(type, fn) {
+      (this._listeners || (this._listeners = [])).push({ type, fn });
+    }
+    emitNotify(bytes, ascii) {
+      let raw;
+      if (ascii) {
+        const hex = Array.from(bytes, (b) => Number(b).toString(16).padStart(2, "0")).join("").toUpperCase();
+        raw = Uint8Array.from([...hex].map((c) => c.charCodeAt(0)));
+      } else {
+        raw = Uint8Array.from(bytes);
+      }
+      this.value = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+      for (const { fn } of (this._listeners || [])) {
+        try { fn({ target: this }); } catch (_) {}
+      }
+    }
     startNotifications() { return Promise.resolve(); }
   }
 
@@ -124,8 +139,8 @@ const mockSource = () => {
         if (state.hangConnect) {
           return new Promise(() => {});
         }
-        if (state.failNextConnect) {
-          state.failNextConnect = false;
+        if (state.refuseConnect || state.failNextConnect) {
+          if (state.failNextConnect) state.failNextConnect = false;
           return Promise.reject(Object.assign(new Error("simulated connect fail"), { name: "NetworkError" }));
         }
         server.connected = true;
@@ -160,9 +175,10 @@ const mockSource = () => {
 
   Object.defineProperty(navigator, "bluetooth", { configurable: true, get() { return bluetooth; } });
   window.__harness = {
-    state, device,
+    state, device, notifyChar,
     fireDisconnect() { device.gatt.disconnect(); },
-    setMode(m) { state.mode = m; window.__MIP_HARNESS_MODE = m; }
+    setMode(m) { state.mode = m; window.__MIP_HARNESS_MODE = m; },
+    emitNotify(bytes, ascii) { notifyChar.emitNotify(bytes, ascii); }
   };
 };
 
@@ -172,7 +188,7 @@ async function withPage(browser, url, mode, fn) {
   await page.addInitScript((m) => { window.__MIP_HARNESS_MODE = m; }, mode);
   await page.addInitScript(mockSource);
   await page.goto(url, { waitUntil: "domcontentloaded" });
-  await page.waitForFunction(() => document.getElementById("debugLog") && /Page ready v5/.test(document.getElementById("debugLog").textContent || ""));
+  await page.waitForFunction(() => document.getElementById("debugLog") && /Page ready v6/.test(document.getElementById("debugLog").textContent || ""));
   try {
     return await fn(page);
   } finally {
@@ -216,9 +232,15 @@ async function run() {
         app: window.MipProtocol && window.MipProtocol.APP_VERSION
       };
     });
-    if (info.ver !== "v5" || info.app !== "v5") fail("version badge/protocol is " + info.ver + "/" + info.app);
+    if (info.ver !== "v6" || info.app !== "v6") fail("version badge/protocol is " + info.ver + "/" + info.app);
     if (!info.versionInStatus) fail("version label is not next to the status line");
     if (!info.lastIsDebug || !info.debugAfterFooter) fail("debug log is not at the bottom of the page");
+    const sensorBeforeDebug = await page.evaluate(() => {
+      const sensor = document.getElementById("sensorCard");
+      const debug = document.getElementById("debugCard") || document.getElementById("debugLog");
+      return !!(sensor && debug && (sensor.compareDocumentPosition(debug) & Node.DOCUMENT_POSITION_FOLLOWING));
+    });
+    if (!sensorBeforeDebug) fail("sensor panel is not above the debug log");
     if (!/Bluetooth API:/.test(info.log) || !/inNavigator=true/.test(info.log) || !/truthy=true/.test(info.log)) {
       fail("Bluetooth API log incomplete: " + info.log);
     }
@@ -368,8 +390,8 @@ async function run() {
       const extra = afterWait.writes.slice(afterDance);
       const drive = extra.filter((b) => b[0] === 0x78);
       if (drive.length) fail("drive loop continued after Dance: " + JSON.stringify(drive));
-      const polls = extra.filter((b) => b[0] === 0x79);
-      if (polls.length) fail("status polling continued after Dance: " + JSON.stringify(polls) + "\n" + afterWait.log);
+      const polls = extra.filter((b) => b[0] === 0x79 || b[0] === 0x81);
+      if (polls.length) fail("status/weight polling continued after Dance: " + JSON.stringify(polls) + "\n" + afterWait.log);
     }
     if (!afterWait.disabled) fail("joystick was not disabled in Dance mode");
     if (!/0x76 0x04/.test(afterWait.log)) fail("Dance mode bytes not logged: " + afterWait.log);
@@ -429,6 +451,133 @@ async function run() {
     if (!/retrying once/i.test(log)) fail("expected App mode retry log: " + log);
     const apps = await page.evaluate(() => window.__harness.state.writes.filter((w) => w.bytes[0] === 0x76 && w.bytes[1] === 0x01).length);
     if (apps < 1) fail("successful App mode write missing after retry");
+  });
+
+
+  await test("sensor notifies update the panel (raw and ASCII-hex)", "success", async (page) => {
+    await page.click("#connectBtn");
+    await page.waitForFunction(() => /Connected to WowWee-MiP-test/.test(document.getElementById("status").textContent || ""), { timeout: 8000 });
+
+    await page.evaluate(() => window.__harness.emitNotify([0x79, 0x60, 0x02], false));
+    await page.evaluate(() => window.__harness.emitNotify([0x0C, 0x03], true));
+    await page.evaluate(() => window.__harness.emitNotify([0x0A, 0x0A], true));
+    await page.evaluate(() => window.__harness.emitNotify([0x81, 0xD3], true));
+    await page.evaluate(() => window.__harness.emitNotify([0x85, 0x00, 0x00, 0x12, 0xF2], true));
+    await page.evaluate(() => window.__harness.emitNotify([0x1D, 0x03], false));
+    await page.evaluate(() => window.__harness.emitNotify([0x1A], false));
+    await page.evaluate(() => window.__harness.emitNotify([0x14, 0x0E, 0x02, 0x1B, 0x07], true));
+    await page.evaluate(() => window.__harness.emitNotify([0x19, 0x02, 0x04], false));
+    await page.evaluate(() => window.__harness.emitNotify([0xAB, 0x01], false));
+
+    const info = await page.evaluate(() => ({
+      battery: document.getElementById("panelBattery").textContent,
+      orient: document.getElementById("panelOrient").textContent,
+      radar: document.getElementById("radarLabel").textContent,
+      radarCls: document.getElementById("radarIndicator").className,
+      gesture: document.getElementById("gestureOut").textContent,
+      tilt: document.getElementById("tiltLabel").textContent,
+      odo: document.getElementById("odoOut").textContent,
+      events: document.getElementById("eventList").textContent,
+      info: document.getElementById("robotInfo").textContent,
+      fw: document.getElementById("fwOut").textContent,
+      log: document.getElementById("debugLog").textContent
+    }));
+    if (!/4\.97 V/.test(info.battery)) fail("panel battery missing: " + info.battery);
+    if (!/Upright/.test(info.orient)) fail("panel orientation missing: " + info.orient);
+    if (!/Under 10 cm/.test(info.radar) || !/radar-near/.test(info.radarCls)) fail("radar near not shown: " + info.radar + " " + info.radarCls);
+    if (!/Left/.test(info.gesture)) fail("gesture missing: " + info.gesture);
+    if (!/Front 45/.test(info.tilt)) fail("tilt missing: " + info.tilt);
+    if (!/100\.0 cm/.test(info.odo) || !/1\.000 m/.test(info.odo)) fail("odometer missing: " + info.odo);
+    if (!/Clap × 3/.test(info.events) || !/Shake detected/.test(info.events) || !/Gesture: Left/.test(info.events)) {
+      fail("events missing: " + info.events);
+    }
+    if (!/FW 2014-02-27 rev 7/.test(info.info) || !/voice chip 2, hardware 4/.test(info.info)) fail("robot info missing: " + info.info);
+    if (!/RX unknown 0xAB 0x01/.test(info.log)) fail("unknown RX not logged: " + info.log);
+
+    await page.evaluate(() => {
+      document.getElementById("senseMode").value = "2";
+      document.getElementById("senseMode").dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await page.waitForFunction(() => window.__harness.state.writes.some((w) => w.bytes[0] === 0x0C && w.bytes[1] === 0x02), { timeout: 3000 });
+    await page.evaluate(() => window.__harness.emitNotify([0x0C, 0x02], false));
+    const gestureEcho = await page.evaluate(() => document.getElementById("radarLabel").textContent);
+    if (/10–30 cm|10-30 cm/.test(gestureEcho)) fail("0x0C 0x02 should not be mid-range radar while in gesture mode: " + gestureEcho);
+
+    await page.evaluate(() => {
+      document.getElementById("senseMode").value = "4";
+      document.getElementById("senseMode").dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await page.waitForFunction(() => window.__harness.state.writes.some((w) => w.bytes[0] === 0x0C && w.bytes[1] === 0x04), { timeout: 3000 });
+    await page.evaluate(() => window.__harness.emitNotify([0x0C, 0x02], true));
+    const mid = await page.evaluate(() => ({
+      label: document.getElementById("radarLabel").textContent,
+      cls: document.getElementById("radarIndicator").className
+    }));
+    if (!/10–30 cm|10-30 cm/.test(mid.label) || !/radar-mid/.test(mid.cls)) fail("radar mid not shown: " + JSON.stringify(mid));
+  });
+
+  await test("sensor polling pauses off App and disconnect; sense mode is re-sent after App", "success", async (page) => {
+    await page.click("#connectBtn");
+    await page.waitForFunction(() => /Connected to WowWee-MiP-test/.test(document.getElementById("status").textContent || ""), { timeout: 8000 });
+    await page.evaluate(() => {
+      document.getElementById("senseMode").value = "4";
+      document.getElementById("senseMode").dispatchEvent(new Event("change", { bubbles: true }));
+      document.getElementById("clapEnable").checked = true;
+      document.getElementById("clapEnable").dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await page.waitForFunction(() => window.__harness.state.writes.some((w) => w.bytes[0] === 0x0C && w.bytes[1] === 0x04), { timeout: 3000 });
+    await page.waitForFunction(() => window.__harness.state.writes.some((w) => w.bytes[0] === 0x1E && w.bytes[1] === 0x01), { timeout: 3000 });
+    await page.waitForFunction(() => window.__harness.state.writes.some((w) => w.bytes[0] === 0x81), { timeout: 3000 });
+
+    await page.evaluate(() => {
+      document.getElementById("mode").value = "4";
+      window.__mipSetGameMode(4);
+    });
+    await page.waitForFunction(() => /Joystick and background polling are off/.test(document.getElementById("driveHint").textContent || ""), { timeout: 3000 });
+    const afterDance = await page.evaluate(() => window.__harness.state.writes.length);
+    await page.waitForTimeout(1200);
+    const danceExtra = await page.evaluate((n) => window.__harness.state.writes.slice(n).map((w) => w.bytes), afterDance);
+    const dancePolls = danceExtra.filter((b) => b[0] === 0x81 || b[0] === 0x79);
+    if (dancePolls.length) fail("polling continued in Dance: " + JSON.stringify(dancePolls));
+    const controlsOff = await page.evaluate(() => document.getElementById("senseMode").disabled && document.getElementById("odoReadBtn").disabled);
+    if (!controlsOff) fail("sensor controls stayed enabled in Dance");
+
+    const writesBeforeApp = await page.evaluate(() => window.__harness.state.writes.length);
+    await page.evaluate(() => {
+      document.getElementById("mode").value = "1";
+      window.__mipSetGameMode(1);
+    });
+    await page.waitForFunction(() => /App mode/.test(document.getElementById("status").textContent || "") || /Connected to WowWee-MiP-test \(App mode\)/.test(document.getElementById("status").textContent || ""), { timeout: 8000 });
+    await page.waitForFunction((n) => {
+      const later = window.__harness.state.writes.slice(n);
+      return later.some((w) => w.bytes[0] === 0x0C && w.bytes[1] === 0x04) &&
+        later.some((w) => w.bytes[0] === 0x1E && w.bytes[1] === 0x01);
+    }, writesBeforeApp, { timeout: 5000 });
+
+    await page.evaluate(() => {
+      window.__harness.state.refuseConnect = true;
+      window.__harness.fireDisconnect();
+    });
+    await page.waitForTimeout(250);
+    const afterDrop = await page.evaluate(() => window.__harness.state.writes.length);
+    await page.waitForTimeout(1200);
+    const dropExtra = await page.evaluate((n) => window.__harness.state.writes.slice(n).map((w) => w.bytes), afterDrop);
+    const dropPolls = dropExtra.filter((b) => b[0] === 0x81 || b[0] === 0x79);
+    if (dropPolls.length) fail("polling continued after disconnect: " + JSON.stringify(dropPolls));
+  });
+
+  await test("odometer reset asks for confirmation before 0x86", "success", async (page) => {
+    await page.click("#connectBtn");
+    await page.waitForFunction(() => /Connected to WowWee-MiP-test/.test(document.getElementById("status").textContent || ""), { timeout: 8000 });
+    page.once("dialog", (d) => d.dismiss());
+    await page.click("#odoResetBtn");
+    await page.waitForTimeout(300);
+    const cancelled = await page.evaluate(() => window.__harness.state.writes.some((w) => w.bytes[0] === 0x86));
+    if (cancelled) fail("reset wrote 0x86 after cancel");
+    page.once("dialog", (d) => d.accept());
+    await page.click("#odoResetBtn");
+    await page.waitForFunction(() => window.__harness.state.writes.some((w) => w.bytes[0] === 0x86), { timeout: 3000 });
+    await page.waitForFunction(() => window.__harness.state.writes.some((w) => w.bytes[0] === 0x85), { timeout: 3000 });
   });
 
   await browser.close();

@@ -32,12 +32,22 @@ function same(a, b, msg) {
   assert(JSON.stringify(a) === JSON.stringify(b), msg + " got " + JSON.stringify(a) + " expected " + JSON.stringify(b));
 }
 
-assert(P.APP_VERSION === "v5", "APP_VERSION v5");
+assert(P.APP_VERSION === "v6", "APP_VERSION v6");
 assert(P.UUID.sendService.includes("ffe5"), "send service");
 assert(P.UUID.sendChar.includes("ffe9"), "send char");
 assert(P.UUID.recvService.includes("ffe0"), "recv service");
 assert(P.UUID.recvChar.includes("ffe4"), "recv char");
 assert(P.CMD.CONTINUOUS_DRIVE === 0x78, "0x78");
+assert(P.CMD.SET_GESTURE_RADAR === 0x0C, "0x0C set radar/gesture");
+assert(P.CMD.GET_RADAR_MODE === 0x0D, "0x0D get radar mode");
+assert(P.CMD.GESTURE_DETECT === 0x0A, "0x0A gesture");
+assert(P.CMD.GET_WEIGHT === 0x81, "0x81 weight");
+assert(P.CMD.READ_ODOMETER === 0x85, "0x85 odometer");
+assert(P.CMD.RESET_ODOMETER === 0x86, "0x86 reset odo");
+assert(P.CMD.CLAP_TIMES === 0x1D, "0x1D clap");
+assert(P.CMD.SET_CLAP_ENABLED === 0x1E, "0x1E clap enable");
+assert(P.CMD.SHAKE_DETECTED === 0x1A, "0x1A shake");
+assert(P.CMD.GET_HARDWARE === 0x19, "0x19 hardware");
 assert(P.DRIVE_INTERVAL_MS === 50, "50ms");
 
 same(P.encodeContinuousDrive(0, 0, false), [0x78, 0, 0], "idle");
@@ -53,8 +63,29 @@ same(P.encodeContinuousDrive(justMove, 0, false), [0x78, 0x01, 0], "slowest forw
 const ascii = Uint8Array.from([0x31,0x34,0x30,0x45,0x30,0x32,0x31,0x42,0x30,0x37]);
 same(P.parseNotify(ascii), [0x14, 0x0E, 0x02, 0x1B, 0x07], "ascii firmware reply");
 same(P.parseNotify(Uint8Array.from([0x79, 0x60, 0x02])), [0x79, 0x60, 0x02], "raw status");
+same(P.parseNotify(P.encodeAsciiNotify([0x0C, 0x03])), [0x0C, 0x03], "ascii radar near");
+same(P.parseNotify(P.encodeAsciiNotify([0x0A, 0x0F])), [0x0A, 0x0F], "ascii gesture forward");
+same(P.parseNotify(P.encodeAsciiNotify([0x81, 0xD3])), [0x81, 0xD3], "ascii weight front");
+same(P.parseNotify(P.encodeAsciiNotify([0x85, 0x00, 0x00, 0x12, 0xF2])), [0x85, 0x00, 0x00, 0x12, 0xF2], "ascii odometer");
+same(P.parseNotify(Uint8Array.from([0x1D, 0x03])), [0x1D, 0x03], "raw clap");
+same(P.parseNotify(Uint8Array.from([0x1A])), [0x1A], "raw shake");
 assert(P.batteryVolts(0x4D) === 4, "4.0V");
 assert(P.batteryVolts(0x7C) === 6.4, "6.4V");
+assert(P.weightDegrees(0x00) === 0, "weight 0");
+assert(P.weightDegrees(0x2D) === 45, "weight +45 back");
+assert(P.weightDegrees(0x01) === 1, "weight +1 back");
+assert(P.weightDegrees(0xD3) === -45, "weight -45 front");
+assert(P.weightDegrees(0xFF) === -1, "weight -1 front");
+assert(P.weightDegrees(0xE7) === -25, "weight -25 front");
+assert(P.weightDegrees(0x80) === 0, "weight reserved mid");
+assert(P.weightLabel(-45) === "Front 45°", "front label");
+assert(P.weightLabel(12) === "Back 12°", "back label");
+assert(P.weightLabel(0) === "Level 0°", "level label");
+assert(P.odometerCm([0x00, 0x00, 0x12, 0xF2]) === 100, "odo 100cm from 4 bytes");
+assert(P.odometerCm([0x85, 0x00, 0x00, 0x12, 0xF2]) === 100, "odo 100cm from 0x85 reply");
+assert(P.odometerCm(Uint8Array.from([0x85, 0x00, 0x00, 0x2F, 0x5D])) === 250, "odo 250cm typed array");
+assert(P.GESTURES[0x0A] === "Left" && P.GESTURES[0x10] === "Back", "gesture map");
+assert(P.RADAR_RANGE[0x01].label && P.RADAR_RANGE[0x02].cls === "radar-mid" && P.RADAR_RANGE[0x03].cls === "radar-near", "radar map");
 
 // Error formatting: Bluefy bare number 2
 const bare = P.describeError(2);
@@ -95,6 +126,8 @@ assert(all.acceptAllDevices === true && !all.filters, "acceptAll mode");
 const footerAt = html.indexOf("</footer>");
 const debugAt = html.indexOf('id="debugLog"');
 assert(debugAt > footerAt, "debug log should be below the footer/controls");
+const sensorAt = html.indexOf('id="sensorCard"');
+assert(sensorAt > footerAt && sensorAt < debugAt, "sensor panel should sit above the debug log");
 assert(html.includes('id="verOut"'), "version label");
 assert(html.includes('id="reconnectBtn"'), "reconnect button");
 assert(html.includes('id="tapReconnectBtn"'), "tap to reconnect");
@@ -109,13 +142,16 @@ assert((html.match(/id="debugLog"/g) || []).length === 1, "single debug log");
 const requiredIds = [
   "connectBtn","scanAllBtn","disconnectBtn","stick","knob","stopBtn","crazyBtn",
   "getUpBtn","fallBtn","statusBtn","sleepBtn","battery","position","chestColor",
-  "sound","volume","mode","unsupported","debugLog","verOut","reconnectBtn"
+  "sound","volume","mode","unsupported","debugLog","verOut","reconnectBtn",
+  "sensorCard","senseMode","radarIndicator","radarLabel","gestureOut",
+  "tiltBar","tiltLabel","odoOut","odoReadBtn","odoResetBtn",
+  "panelBattery","panelOrient","clapEnable","eventList","robotInfo"
 ];
 for (const id of requiredIds) {
   assert(html.includes('id="' + id + '"'), "missing #" + id);
 }
 
-console.log("ok: syntax, v5, UUIDs, drive encoding, notify parse, error mapping, markup");
+console.log("ok: syntax, v6, UUIDs, drive encoding, notify parse, sensors, error mapping, markup");
 
 const started = Date.now();
 try {

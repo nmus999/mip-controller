@@ -17,7 +17,7 @@ if (check.status !== 0) {
   process.exit(1);
 }
 
-const context = { console, globalThis: {}, window: { addEventListener() {}, onerror: null }, document: undefined, navigator: undefined };
+const context = { console, globalThis: {}, window: { addEventListener() {}, onerror: null }, document: undefined, navigator: undefined, setTimeout, clearTimeout };
 context.globalThis = context;
 context.window = Object.assign(context.window, { addEventListener() {} });
 vm.createContext(context);
@@ -32,7 +32,7 @@ function same(a, b, msg) {
   assert(JSON.stringify(a) === JSON.stringify(b), msg + " got " + JSON.stringify(a) + " expected " + JSON.stringify(b));
 }
 
-assert(P.APP_VERSION === "v4", "APP_VERSION v4");
+assert(P.APP_VERSION === "v5", "APP_VERSION v5");
 assert(P.UUID.sendService.includes("ffe5"), "send service");
 assert(P.UUID.sendChar.includes("ffe9"), "send char");
 assert(P.UUID.recvService.includes("ffe0"), "recv service");
@@ -97,6 +97,12 @@ const debugAt = html.indexOf('id="debugLog"');
 assert(debugAt > footerAt, "debug log should be below the footer/controls");
 assert(html.includes('id="verOut"'), "version label");
 assert(html.includes('id="reconnectBtn"'), "reconnect button");
+assert(html.includes('id="tapReconnectBtn"'), "tap to reconnect");
+assert(P.isValidGameMode(1) && P.isValidGameMode(8) && P.isAppMode(P.APP_MODE), "valid app mode");
+assert(!P.isValidGameMode(0) && !P.isValidGameMode(9) && !P.isValidGameMode(1.5), "reject invalid modes");
+assert(P.formatCommandBytes([0x76, 0x01]) === "0x76 0x01", "format 0x76 0x01");
+assert(P.formatCommandBytes([0x77]) === "0x77", "format stop");
+assert(P.GATT_CONNECT_TIMEOUT_MS === 6000, "6s connect timeout");
 assert((html.match(/id="verOut"/g) || []).length === 1, "single version label at top");
 assert((html.match(/id="debugLog"/g) || []).length === 1, "single debug log");
 
@@ -109,5 +115,19 @@ for (const id of requiredIds) {
   assert(html.includes('id="' + id + '"'), "missing #" + id);
 }
 
-console.log("ok: syntax, v4, UUIDs, drive encoding, notify parse, error mapping, markup");
+console.log("ok: syntax, v5, UUIDs, drive encoding, notify parse, error mapping, markup");
+
+const started = Date.now();
+try {
+  await P.withTimeout(new Promise(() => {}), 40, "hang");
+  throw new Error("withTimeout should have rejected");
+} catch (err) {
+  if (err && err.message === "withTimeout should have rejected") throw err;
+  assert(err && err.name === "TimeoutError", "TimeoutError name: " + (err && err.name));
+  assert(/timed out after 40ms/.test(err.message), err.message);
+  assert(Date.now() - started >= 35, "timeout waited");
+}
+
+const resolved = await P.withTimeout(Promise.resolve("ok"), 200, "quick");
+assert(resolved === "ok", "withTimeout passes through");
 fs.unlinkSync(extracted);

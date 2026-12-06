@@ -168,6 +168,21 @@
       margin: 6px 0 0;
       font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     }
+    #stick.disabled {
+      opacity: .45;
+      pointer-events: none;
+      filter: grayscale(.25);
+    }
+    .tap-reconnect {
+      display: none;
+      width: 100%;
+      margin-top: 10px;
+      min-height: 56px;
+      font-size: 1.08rem;
+      background: #1d6f9a;
+      border-color: #3aa0d8;
+    }
+    .tap-reconnect.show { display: block; }
     @media (min-width: 820px) {
       .layout { display: grid; grid-template-columns: 1.1fr .9fr; gap: 12px; align-items: start; }
     }
@@ -184,7 +199,7 @@
 
   <section class="card">
     <div class="row" style="justify-content:space-between">
-      <div class="status"><span id="dot" class="dot"></span><div id="status">Disconnected</div><span id="verOut" class="ver">v4</span></div>
+      <div class="status"><span id="dot" class="dot"></span><div id="status">Disconnected</div><span id="verOut" class="ver">v5</span></div>
       <div class="row">
         <button id="connectBtn" class="primary" type="button">Connect</button>
         <button id="scanAllBtn" class="ghost" type="button">Browse all devices</button>
@@ -192,6 +207,7 @@
         <button id="disconnectBtn" type="button" disabled>Disconnect</button>
       </div>
     </div>
+    <button id="tapReconnectBtn" class="tap-reconnect" type="button">Tap to reconnect</button>
   </section>
 
 
@@ -199,7 +215,7 @@
     <section class="card">
       <div class="stick-wrap">
         <div id="stick" aria-label="Drive joystick"><div id="knob"></div></div>
-        <div class="hint">Hold to drive. Release or press Stop to halt. On a keyboard, use WASD or arrow keys.</div>
+        <div class="hint" id="driveHint">Hold to drive. Release or press Stop to halt. On a keyboard, use WASD or arrow keys.</div>
         <div class="toggles">
           <button id="stopBtn" class="danger" type="button" disabled>Stop</button>
           <button id="crazyBtn" type="button" disabled>Crazy drive off</button>
@@ -284,7 +300,7 @@
       </select>
       <button id="modeBtn" type="button" disabled>Set mode</button>
     </div>
-    <p class="hint" style="text-align:left;margin:.6rem 0 0">Dance, roam, and similar modes take over the robot. Switch back to App mode before driving with the joystick.</p>
+    <p class="hint" id="modeHint" style="text-align:left;margin:.6rem 0 0">Official Set Game Mode is 0x76 plus one byte: 0x01 App, 0x02 Cage, 0x03 Tracking, 0x04 Dance, 0x05 Default, 0x06 Stack, 0x07 Trick, 0x08 Roam. In Dance and other non-App modes this page stops the drive loop and status polling. Switching back to App will reconnect first if the link dropped.</p>
   </section>
 
   <footer>
@@ -318,7 +334,7 @@ const UUID = {
   recvService: "0000ffe0" + BT_BASE,
   recvChar: "0000ffe4" + BT_BASE
 };
-const APP_VERSION = "v4";
+const APP_VERSION = "v5";
 function dbg(msg) {
   try {
     const el = document.getElementById("debugLog");
@@ -689,6 +705,33 @@ function hexColorToRgb(hex) {
   return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
 }
 
+const APP_MODE = 0x01;
+const GATT_CONNECT_TIMEOUT_MS = 6000;
+
+function isValidGameMode(mode) {
+  return Number.isInteger(mode) && mode >= 0x01 && mode <= 0x08;
+}
+
+function isAppMode(mode) {
+  return mode === APP_MODE;
+}
+
+function formatCommandBytes(bytes) {
+  return Array.from(bytes, (b) => "0x" + Number(b).toString(16).toUpperCase().padStart(2, "0")).join(" ");
+}
+
+function withTimeout(promise, ms, label) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error((label || "operation") + " timed out after " + ms + "ms");
+      err.name = "TimeoutError";
+      reject(err);
+    }, ms);
+  });
+  return Promise.race([Promise.resolve(promise), timeout]).finally(() => clearTimeout(timer));
+}
+
 function buildRequestDeviceOptions(acceptAll) {
   const optionalServices = [UUID.sendService, UUID.recvService];
   if (acceptAll) return { acceptAllDevices: true, optionalServices };
@@ -707,9 +750,10 @@ function buildRequestDeviceOptions(acceptAll) {
 
 const MipProtocol = {
   UUID, CMD, POSITIONS, GAME_MODES, SOUNDS, DRIVE_INTERVAL_MS, DEADZONE, APP_VERSION,
+  APP_MODE, GATT_CONNECT_TIMEOUT_MS,
   encodeContinuousDrive, parseNotify, batteryVolts, hexColorToRgb,
   describeError, formatErrorLog, explainConnectError, isUserCancel, describeBluetoothSync,
-  buildRequestDeviceOptions
+  buildRequestDeviceOptions, isValidGameMode, isAppMode, formatCommandBytes, withTimeout
 };
 if (typeof globalThis !== "undefined") globalThis.MipProtocol = MipProtocol;
 
@@ -745,7 +789,12 @@ function initUi() {
     writeChain: Promise.resolve(),
     userDisconnect: false,
     autoRetries: 0,
-    autoRetryTimer: null
+    autoRetryTimer: null,
+    chosenMode: APP_MODE,
+    restoreAppOnConnect: true,
+    needsPicker: false,
+    lastTx: null,
+    connectedAt: null
   };
 
   function setStatus(text, kind) {
@@ -760,6 +809,8 @@ function initUi() {
     const canReconnect = !busy && !!state.knownDevice;
     $("reconnectBtn").hidden = !state.knownDevice;
     $("reconnectBtn").disabled = !canReconnect;
+    const tap = $("tapReconnectBtn");
+    if (tap) tap.classList.toggle("show", !!state.needsPicker && !state.connected && !state.connecting);
   }
 
   function setConnected(on) {
@@ -783,6 +834,9 @@ function initUi() {
     return enqueueWrite(async () => {
       if (!state.writeChar) throw new Error("Not connected");
       const buf = new Uint8Array(bytes);
+      state.lastTx = { label: formatCommandBytes(buf), at: Date.now(), bytes: Array.from(buf) };
+      const isDrive = buf[0] === CMD.CONTINUOUS_DRIVE;
+      if (!isDrive) dbg("TX " + formatCommandBytes(buf));
       const props = state.writeChar.properties || {};
       const canWoR = !!props.writeWithoutResponse && typeof state.writeChar.writeValueWithoutResponse === "function";
       if (canWoR) return state.writeChar.writeValueWithoutResponse(buf);
@@ -793,10 +847,12 @@ function initUi() {
   async function send(...bytes) {
     try {
       await writeBytes(bytes);
+      return true;
     } catch (err) {
-      dbg("Write failed: " + formatErrorLog(err));
+      dbg("Write failed (" + formatCommandBytes(bytes) + "): " + formatErrorLog(err));
       const text = (err && err.message) ? err.message : String(err);
       setStatus("Write failed: " + text, "err");
+      return false;
     }
   }
 
@@ -810,12 +866,16 @@ function initUi() {
       const pos = POSITIONS[bytes[2]] || ("Unknown (0x" + bytes[2].toString(16) + ")");
       $("battery").textContent = volts.toFixed(2) + " V (raw 0x" + bytes[1].toString(16) + ")";
       $("position").textContent = pos;
+      const low = volts < 4.0 ? "  (below official 4.0 V floor; a single 18650 can brown out)" : "";
+      dbg("Battery " + volts.toFixed(2) + " V (raw 0x" + bytes[1].toString(16).toUpperCase() + "), position: " + pos + low);
     } else if (cmd === CMD.GET_VOLUME && bytes.length >= 2) {
       $("volumeOut").textContent = String(bytes[1]);
       $("volume").value = String(Math.min(7, Math.max(0, bytes[1])));
     } else if (cmd === CMD.GET_GAME_MODE && bytes.length >= 2) {
       $("modeOut").textContent = GAME_MODES[bytes[1]] || String(bytes[1]);
       if (GAME_MODES[bytes[1]]) $("mode").value = String(bytes[1]);
+      dbg("RX game mode " + formatCommandBytes(bytes) + " (" + (GAME_MODES[bytes[1]] || "unknown") + ")");
+      if (isValidGameMode(bytes[1])) applyModeUi(bytes[1]);
     } else if (cmd === CMD.GET_SOFTWARE && bytes.length >= 5) {
       $("fwOut").textContent = "20" + String(bytes[1]).padStart(2, "0") + "-" +
         String(bytes[2]).padStart(2, "0") + "-" + String(bytes[3]).padStart(2, "0") +
@@ -843,7 +903,7 @@ function initUi() {
   }
 
   function tickDrive() {
-    if (!state.connected) return;
+    if (!state.connected || !isAppMode(state.chosenMode)) return;
     if (Math.abs(state.forward) < DEADZONE && Math.abs(state.turn) < DEADZONE) {
       send(CMD.STOP);
       return;
@@ -853,10 +913,39 @@ function initUi() {
   }
 
   function startDriveLoop() {
+    if (!state.connected || !isAppMode(state.chosenMode)) return;
     if (state.driveTimer) return;
     state.driving = true;
     tickDrive();
     state.driveTimer = setInterval(tickDrive, DRIVE_INTERVAL_MS);
+  }
+
+  function stopBackgroundWrites() {
+    stopDriveLoop();
+    resetKnob();
+    if (state.statusTimer) { clearInterval(state.statusTimer); state.statusTimer = null; }
+  }
+
+  function startStatusPolling() {
+    if (state.statusTimer) clearInterval(state.statusTimer);
+    if (!state.connected || !isAppMode(state.chosenMode)) return;
+    state.statusTimer = setInterval(() => {
+      if (state.connected && isAppMode(state.chosenMode)) send(CMD.GET_STATUS);
+    }, 10000);
+  }
+
+  function applyModeUi(mode) {
+    const app = isAppMode(mode);
+    const stickEl = $("stick");
+    if (stickEl) stickEl.classList.toggle("disabled", !app);
+    const hint = $("driveHint");
+    if (hint) {
+      hint.textContent = app
+        ? "Hold to drive. Release or press Stop to halt. On a keyboard, use WASD or arrow keys."
+        : ("Joystick and background polling are off while the robot is in " + (GAME_MODES[mode] || ("mode " + mode)) + ". Switch back to App mode to drive. If the link dropped during the mode, this page will reconnect before sending App.");
+    }
+    if (!app) stopBackgroundWrites();
+    else if (state.connected) startStatusPolling();
   }
 
   function resetKnob() {
@@ -884,7 +973,7 @@ function initUi() {
 
   const stick = $("stick");
   stick.addEventListener("pointerdown", (ev) => {
-    if (!state.connected) return;
+    if (!state.connected || !isAppMode(state.chosenMode)) return;
     state.pointerId = ev.pointerId;
     stick.setPointerCapture(ev.pointerId);
     setStickFromEvent(ev);
@@ -920,7 +1009,7 @@ function initUi() {
     else startDriveLoop();
   }
   window.addEventListener("keydown", (ev) => {
-    if (!state.connected) return;
+    if (!state.connected || !isAppMode(state.chosenMode)) return;
     if (["ArrowUp","ArrowDown","ArrowLeft","ArrowRight","KeyW","KeyA","KeyS","KeyD","Space"].includes(ev.code)) {
       ev.preventDefault();
     }
@@ -939,10 +1028,42 @@ function initUi() {
     device.__mipDisconnectBound = true;
   }
 
-  async function openGatt(device) {
+  async function connectGattWithTimeout(device) {
+    dbg("Calling gatt.connect() with " + GATT_CONNECT_TIMEOUT_MS + "ms timeout");
+    try {
+      return await withTimeout(device.gatt.connect(), GATT_CONNECT_TIMEOUT_MS, "gatt.connect()");
+    } catch (err) {
+      if (err && err.name === "TimeoutError") {
+        dbg("gatt.connect() timed out after " + GATT_CONNECT_TIMEOUT_MS + "ms; calling disconnect() to unstick");
+        try { if (device.gatt && typeof device.gatt.disconnect === "function") device.gatt.disconnect(); }
+        catch (e) { dbg("disconnect after timeout: " + formatErrorLog(e)); }
+      }
+      throw err;
+    }
+  }
+
+  function markNeedsPicker(statusText) {
+    state.needsPicker = true;
+    if (statusText) setStatus(statusText, "err");
+    updateConnectButtons();
+  }
+
+  function handleConnectTimeout(err, context) {
+    dbg("Connect failure (" + context + "): " + formatErrorLog(err));
+    if (err && err.name === "TimeoutError") {
+      markNeedsPicker("Reconnect timed out. Tap “Tap to reconnect” to pick the robot again.");
+      return true;
+    }
+    return false;
+  }
+
+  async function openGatt(device, opts) {
+    opts = opts || {};
+    const fresh = !!opts.fresh;
+    const skipMode = !!opts.skipMode;
     setStatus("Connecting to " + (device.name || "MiP") + "…", "warn");
     bindDisconnect(device);
-    const server = await device.gatt.connect();
+    const server = await connectGattWithTimeout(device);
     dbg("GATT connected");
     const sendService = await server.getPrimaryService(UUID.sendService);
     const writeChar = await sendService.getCharacteristic(UUID.sendChar);
@@ -961,26 +1082,53 @@ function initUi() {
     state.writeChar = writeChar;
     state.notifyChar = notifyChar;
     state.autoRetries = 0;
-    setConnected(true);
-    setStatus("Connected to " + (device.name || "MiP"), "ok");
-    // App mode cancels gesture/radar so the joystick can drive (MiP-Protocol.md 0x76 / 0x01).
-    await send(CMD.SET_GAME_MODE, 0x01);
-    await send(CMD.GET_STATUS);
-    await send(CMD.GET_VOLUME);
-    await send(CMD.GET_GAME_MODE);
-    await send(CMD.GET_SOFTWARE);
-    await send(CMD.GET_CHEST_LED);
-    if (state.statusTimer) clearInterval(state.statusTimer);
-    state.statusTimer = setInterval(() => {
-      if (state.connected) send(CMD.GET_STATUS);
-    }, 10000);
+    state.connectedAt = Date.now();
+    state.needsPicker = false;
+    state.writeChar = writeChar;
+    if (skipMode) {
+      setConnected(true);
+      setStatus("Connected to " + (device.name || "MiP"), "ok");
+      dbg("GATT up; skipping automatic mode commands (caller will send them)");
+      return;
+    }
+    const sendApp = fresh || state.restoreAppOnConnect || !state.chosenMode || isAppMode(state.chosenMode);
+    if (sendApp) {
+      dbg("Sending Stop, stop-sound, then Set Game Mode " + formatCommandBytes([CMD.SET_GAME_MODE, APP_MODE]) + " (App) on connect");
+      state.chosenMode = APP_MODE;
+      state.restoreAppOnConnect = true;
+      await send(CMD.STOP);
+      await send(CMD.PLAY_SOUND, 105, 0);
+      let ok = await send(CMD.SET_GAME_MODE, APP_MODE);
+      if (!ok) {
+        dbg("App mode write failed on connect; retrying once");
+        ok = await send(CMD.SET_GAME_MODE, APP_MODE);
+      }
+      await send(CMD.GET_STATUS);
+      await send(CMD.GET_VOLUME);
+      await send(CMD.GET_GAME_MODE);
+      await send(CMD.GET_SOFTWARE);
+      await send(CMD.GET_CHEST_LED);
+      setConnected(true);
+      applyModeUi(APP_MODE);
+      startStatusPolling();
+      setStatus("Connected to " + (device.name || "MiP"), "ok");
+    } else {
+      dbg("Skipping automatic App mode on reconnect; last chosen mode was " +
+        (GAME_MODES[state.chosenMode] || state.chosenMode) + " (" +
+        formatCommandBytes([CMD.SET_GAME_MODE, state.chosenMode]) +
+        "). Use Set mode if you want App again.");
+      setConnected(true);
+      applyModeUi(state.chosenMode);
+      setStatus("Connected to " + (device.name || "MiP"), "ok");
+    }
   }
 
   function scheduleAutoRetry() {
     if (state.userDisconnect || state.connected || state.connecting) return;
+    if (state.needsPicker) return;
     if (!state.knownDevice) return;
     if (state.autoRetries >= 2) {
-      setStatus("Connection lost. Tap Reconnect to try again.", "warn");
+      setStatus("Connection lost. Tap Reconnect or “Tap to reconnect”.", "warn");
       return;
     }
     state.autoRetries += 1;
@@ -999,7 +1147,9 @@ function initUi() {
     const acceptAll = !!(opts && opts.acceptAll);
     const reuseOnly = !!(opts && opts.reuseOnly);
     const fromAutoRetry = !!(opts && opts.fromAutoRetry);
-    dbg("Connect tapped (" + (reuseOnly ? "reuse known device" : (acceptAll ? "all devices" : "filtered")) + ")");
+    const forcePicker = !!(opts && opts.forcePicker);
+    const freshAfterPicker = !!(opts && opts.fresh);
+    dbg("Connect tapped (" + (forcePicker ? "tap to reconnect / picker" : (reuseOnly ? "reuse known device" : (acceptAll ? "all devices" : "filtered"))) + ")");
     if (state.connecting) {
       dbg("Connect ignored: already connecting");
       return;
@@ -1022,15 +1172,15 @@ function initUi() {
     updateConnectButtons();
 
     try {
-      // Prefer a direct gatt.connect() on a remembered device before opening the picker.
-      const known = state.knownDevice || state.device;
+      const known = (!forcePicker) && (state.knownDevice || state.device);
       if (known && known.gatt) {
         try {
           dbg("Trying known device.gatt.connect() before requestDevice");
-          await openGatt(known);
+          await openGatt(known, { fresh: false });
           return;
         } catch (reuseErr) {
           dbg("Known-device connect failed: " + formatErrorLog(reuseErr));
+          if (handleConnectTimeout(reuseErr, "reuse known device")) return;
           if (reuseOnly) {
             const explained = explainConnectError(reuseErr, { filtered: false });
             setStatus(explained.status, explained.kind);
@@ -1039,8 +1189,8 @@ function initUi() {
           }
         }
       }
-      if (reuseOnly) {
-        setStatus("No remembered device to reconnect. Tap Connect.", "warn");
+      if (reuseOnly && !forcePicker) {
+        setStatus("No remembered device to reconnect. Tap Connect or “Tap to reconnect”.", "warn");
         return;
       }
 
@@ -1059,8 +1209,9 @@ function initUi() {
         return;
       }
       try {
-        await openGatt(device);
+        await openGatt(device, { fresh: forcePicker ? false : true });
       } catch (err) {
+        if (handleConnectTimeout(err, "openGatt after picker")) return;
         dbg("Setup error: " + formatErrorLog(err));
         const explained = explainConnectError(err, { filtered: !acceptAll });
         setStatus("Connected, but setup failed: " + explained.status, "err");
@@ -1072,14 +1223,16 @@ function initUi() {
   }
 
   function onDisconnected() {
-    dbg("gattserverdisconnected");
-    stopDriveLoop();
-    if (state.statusTimer) { clearInterval(state.statusTimer); state.statusTimer = null; }
+    const age = state.connectedAt != null ? (Date.now() - state.connectedAt) : null;
+    const last = state.lastTx;
+    dbg("gattserverdisconnected after " + (age != null ? age + "ms since connect" : "unknown uptime") +
+      "; last TX " + (last ? last.label + " (" + (Date.now() - last.at) + "ms ago)" : "none"));
+    stopBackgroundWrites();
     state.server = null;
     state.writeChar = null;
     state.notifyChar = null;
+    const wasConnecting = state.connecting;
     state.connected = false;
-    state.connecting = false;
     updateConnectButtons();
     const ids = [
       "disconnectBtn","stopBtn","crazyBtn","getUpBtn","fallBtn","statusBtn","sleepBtn",
@@ -1092,11 +1245,16 @@ function initUi() {
       setStatus("Disconnected", "");
       return;
     }
+    if (wasConnecting) {
+      dbg("Disconnect during an in-progress connect; not auto-retrying (caller will handle it)");
+      return;
+    }
     scheduleAutoRetry();
   }
 
   async function disconnect() {
     state.userDisconnect = true;
+    state.needsPicker = false;
     if (state.autoRetryTimer) { clearTimeout(state.autoRetryTimer); state.autoRetryTimer = null; }
     await stopRobot();
     try {
@@ -1109,10 +1267,104 @@ function initUi() {
     onDisconnected();
   }
 
-  if (typeof window !== "undefined") window.__mipConnect = connect;
+  function gattIsReady() {
+    return !!(state.device && state.device.gatt && state.device.gatt.connected && state.writeChar);
+  }
+
+  async function ensureConnectedForAppMode() {
+    const connected = !!(state.device && state.device.gatt && state.device.gatt.connected);
+    dbg("Switch-to-App precheck: gatt.connected=" + connected + " writeChar=" + !!state.writeChar);
+    if (gattIsReady()) return true;
+    const device = state.knownDevice || state.device;
+    if (!device) {
+      dbg("No known device to reconnect before App mode");
+      markNeedsPicker("Link is down and no remembered device. Tap “Tap to reconnect”, then set App mode.");
+      return false;
+    }
+    dbg("Link is down; reconnecting before sending App mode");
+    setStatus("Link dropped. Reconnecting before App mode…", "warn");
+    const already = state.connecting;
+    if (!already) {
+      state.connecting = true;
+      updateConnectButtons();
+    }
+    try {
+      await openGatt(device, { fresh: false, skipMode: true });
+      return gattIsReady();
+    } catch (err) {
+      if (handleConnectTimeout(err, "reconnect before App mode")) return false;
+      dbg("Reconnect before App mode failed: " + formatErrorLog(err));
+      markNeedsPicker("Could not reconnect. Tap “Tap to reconnect”, then set App mode.");
+      return false;
+    } finally {
+      if (!already) {
+        state.connecting = false;
+        updateConnectButtons();
+      }
+    }
+  }
+
+  async function setGameModeFromUser(mode) {
+    if (!isValidGameMode(mode)) {
+      dbg("Refusing invalid game mode " + mode + " (official 0x76 accepts 0x01–0x08 only)");
+      setStatus("Invalid game mode. Official values are 1–8.", "err");
+      return;
+    }
+    const name = GAME_MODES[mode] || String(mode);
+    dbg("Set mode requested: " + name + " (" + formatCommandBytes([CMD.SET_GAME_MODE, mode]) + ")");
+
+    if (!isAppMode(mode)) {
+      state.chosenMode = mode;
+      state.restoreAppOnConnect = false;
+      stopBackgroundWrites();
+      applyModeUi(mode);
+      dbg("Leaving App; background writes stopped. Sending only " + formatCommandBytes([CMD.SET_GAME_MODE, mode]));
+      const ok = await send(CMD.SET_GAME_MODE, mode);
+      if (ok) $("modeOut").textContent = name;
+      else dbg("Non-App mode write failed");
+      return;
+    }
+
+    dbg("Switching back to App: check link, send Stop 0x77 and stop-sound 0x06 0x69, then 0x76 0x01 (retry once)");
+    state.restoreAppOnConnect = true;
+    state.chosenMode = APP_MODE;
+    const up = await ensureConnectedForAppMode();
+    if (!up) {
+      dbg("Cannot send App mode yet; waiting for a reconnect gesture");
+      setStatus("Link is down. Tap “Tap to reconnect”, then Set mode to App again if needed.", "err");
+      applyModeUi(APP_MODE);
+      return;
+    }
+    dbg("Sending Stop (0x77) before App mode");
+    await send(CMD.STOP);
+    dbg("Sending stop-sound (0x06 0x69) before App mode");
+    await send(CMD.PLAY_SOUND, 105, 0);
+    dbg("Sending Set Game Mode " + formatCommandBytes([CMD.SET_GAME_MODE, APP_MODE]) + " (App)");
+    let ok = await send(CMD.SET_GAME_MODE, APP_MODE);
+    if (!ok) {
+      dbg("App mode write failed; retrying once");
+      ok = await send(CMD.SET_GAME_MODE, APP_MODE);
+    }
+    if (ok) {
+      applyModeUi(APP_MODE);
+      startStatusPolling();
+      await send(CMD.GET_GAME_MODE);
+      await send(CMD.GET_STATUS);
+      setStatus("Connected to " + ((state.device && state.device.name) || "MiP") + " (App mode)", "ok");
+    } else {
+      dbg("App mode write failed after retry");
+      setStatus("Failed to switch back to App mode. Check the link and try Set mode again.", "err");
+    }
+  }
+
+  if (typeof window !== "undefined") {
+    window.__mipConnect = connect;
+    window.__mipSetGameMode = setGameModeFromUser;
+  }
   $("connectBtn").addEventListener("click", () => connect({ acceptAll: false }));
   $("scanAllBtn").addEventListener("click", () => connect({ acceptAll: true }));
   $("reconnectBtn").addEventListener("click", () => connect({ reuseOnly: true }));
+  $("tapReconnectBtn").addEventListener("click", () => connect({ forcePicker: true }));
   $("disconnectBtn").addEventListener("click", disconnect);
   $("stopBtn").addEventListener("click", stopRobot);
   $("crazyBtn").addEventListener("click", () => {
@@ -1159,8 +1411,7 @@ function initUi() {
   $("stopSoundBtn").addEventListener("click", () => send(CMD.PLAY_SOUND, 105, 0));
   $("modeBtn").addEventListener("click", () => {
     const mode = parseInt($("mode").value, 10);
-    send(CMD.SET_GAME_MODE, mode);
-    send(CMD.GET_GAME_MODE);
+    setGameModeFromUser(mode);
   });
 
   setConnected(false);

@@ -54,7 +54,9 @@ const mockSource = () => {
     inflight: 0,
     overlapErrors: 0,
     disconnected: 0,
-    requestDelays: 80
+    requestDelays: 80,
+    hangConnect: mode === "hangConnect",
+    failWriteAppOnce: false
   };
 
   class FakeChar {
@@ -68,11 +70,18 @@ const mockSource = () => {
       this.value = null;
     }
     async _write(buf, kind) {
+      const bytes = Array.from(new Uint8Array(buf));
+      if (state.failWriteAppOnce && bytes[0] === 0x76 && bytes[1] === 0x01) {
+        state.failWriteAppOnce = false;
+        const err = new Error("simulated App mode write failure");
+        err.name = "NetworkError";
+        throw err;
+      }
       state.inflight++;
       state.maxInflight = Math.max(state.maxInflight, state.inflight);
       if (state.inflight > 1) state.overlapErrors++;
       await new Promise((r) => setTimeout(r, 20));
-      state.writes.push({ kind, bytes: Array.from(new Uint8Array(buf)) });
+      state.writes.push({ kind, bytes });
       state.inflight--;
     }
     writeValue(buf) { return this._write(buf, "writeValue"); }
@@ -112,6 +121,9 @@ const mockSource = () => {
       get connected() { return server.connected; },
       connect() {
         state.connectCount++;
+        if (state.hangConnect) {
+          return new Promise(() => {});
+        }
         if (state.failNextConnect) {
           state.failNextConnect = false;
           return Promise.reject(Object.assign(new Error("simulated connect fail"), { name: "NetworkError" }));
@@ -160,7 +172,7 @@ async function withPage(browser, url, mode, fn) {
   await page.addInitScript((m) => { window.__MIP_HARNESS_MODE = m; }, mode);
   await page.addInitScript(mockSource);
   await page.goto(url, { waitUntil: "domcontentloaded" });
-  await page.waitForFunction(() => document.getElementById("debugLog") && /Page ready v4/.test(document.getElementById("debugLog").textContent || ""));
+  await page.waitForFunction(() => document.getElementById("debugLog") && /Page ready v5/.test(document.getElementById("debugLog").textContent || ""));
   try {
     return await fn(page);
   } finally {
@@ -204,7 +216,7 @@ async function run() {
         app: window.MipProtocol && window.MipProtocol.APP_VERSION
       };
     });
-    if (info.ver !== "v4" || info.app !== "v4") fail("version badge/protocol is " + info.ver + "/" + info.app);
+    if (info.ver !== "v5" || info.app !== "v5") fail("version badge/protocol is " + info.ver + "/" + info.app);
     if (!info.versionInStatus) fail("version label is not next to the status line");
     if (!info.lastIsDebug || !info.debugAfterFooter) fail("debug log is not at the bottom of the page");
     if (!/Bluetooth API:/.test(info.log) || !/inNavigator=true/.test(info.log) || !/truthy=true/.test(info.log)) {
@@ -325,7 +337,102 @@ async function run() {
     if (afterRetry.connectCount < 2) fail("auto-retry did not call gatt.connect again");
   });
 
+
+  await test("mode switch stops drive loop; App restore sends stop then 0x76 0x01", "success", async (page) => {
+    await page.click("#connectBtn");
+    await page.waitForFunction(() => /Connected to WowWee-MiP-test/.test(document.getElementById("status").textContent || ""), { timeout: 8000 });
+    await page.waitForFunction(() => window.__harness.state.writes.length > 0, { timeout: 4000 });
+
+    await page.evaluate(() => {
+      const stick = document.getElementById("stick");
+      const r = stick.getBoundingClientRect();
+      stick.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerId: 1, clientX: r.left + r.width / 2, clientY: r.top + r.height * 0.2 }));
+    });
+    await page.waitForFunction(() => window.__harness.state.writes.some((w) => w.bytes[0] === 0x78), { timeout: 2000 });
+
+    await page.evaluate(() => {
+      document.getElementById("mode").value = "4";
+      window.__mipSetGameMode(4);
+    });
+    await page.waitForFunction(() => /Joystick and background polling are off/.test(document.getElementById("driveHint").textContent || ""), { timeout: 3000 });
+    await page.waitForFunction(() => window.__harness.state.writes.some((w) => w.bytes[0] === 0x76 && w.bytes[1] === 0x04), { timeout: 3000 });
+    const afterDance = await page.evaluate(() => window.__harness.state.writes.length);
+    await page.waitForTimeout(400);
+    const afterWait = await page.evaluate(() => ({
+      writes: window.__harness.state.writes.map((w) => w.bytes),
+      count: window.__harness.state.writes.length,
+      disabled: document.getElementById("stick").classList.contains("disabled"),
+      log: document.getElementById("debugLog").textContent
+    }));
+    if (afterWait.count > afterDance) {
+      const extra = afterWait.writes.slice(afterDance);
+      const drive = extra.filter((b) => b[0] === 0x78);
+      if (drive.length) fail("drive loop continued after Dance: " + JSON.stringify(drive));
+      const polls = extra.filter((b) => b[0] === 0x79);
+      if (polls.length) fail("status polling continued after Dance: " + JSON.stringify(polls) + "\n" + afterWait.log);
+    }
+    if (!afterWait.disabled) fail("joystick was not disabled in Dance mode");
+    if (!/0x76 0x04/.test(afterWait.log)) fail("Dance mode bytes not logged: " + afterWait.log);
+
+    // Drop the link, then switch back to App — must reconnect, then Stop, stop-sound, App mode.
+    await page.evaluate(() => window.__harness.fireDisconnect());
+    await page.waitForTimeout(80);
+    const connectsBefore = await page.evaluate(() => window.__harness.state.connectCount);
+    await page.evaluate(() => {
+      document.getElementById("mode").value = "1";
+      window.__mipSetGameMode(1);
+    });
+    await page.waitForFunction(() => /App mode/.test(document.getElementById("status").textContent || "") || /Connected to WowWee-MiP-test \(App mode\)/.test(document.getElementById("status").textContent || ""), { timeout: 8000 });
+    const afterApp = await page.evaluate(() => ({
+      connects: window.__harness.state.connectCount,
+      writes: window.__harness.state.writes.map((w) => w.bytes),
+      disabled: document.getElementById("stick").classList.contains("disabled"),
+      log: document.getElementById("debugLog").textContent
+    }));
+    if (afterApp.connects <= connectsBefore) fail("switching back to App did not reconnect a dropped link");
+    const seq = afterApp.writes.map((b) => b.join(","));
+    const joined = afterApp.writes.map((b) => b.map((n) => "0x" + n.toString(16)).join(" ")).join(" | ");
+    const hasStop = afterApp.writes.some((b) => b[0] === 0x77);
+    const hasMute = afterApp.writes.some((b) => b[0] === 0x06 && b[1] === 105);
+    const hasApp = afterApp.writes.some((b) => b[0] === 0x76 && b[1] === 0x01);
+    if (!hasStop || !hasMute || !hasApp) fail("App restore sequence missing stop/stop-sound/App: " + joined);
+    if (afterApp.disabled) fail("joystick stayed disabled after App mode");
+    if (!/Switching back to App/.test(afterApp.log)) fail("missing switch-back log: " + afterApp.log);
+  });
+
+  await test("hung gatt.connect() times out and shows Tap to reconnect", "hangConnect", async (page) => {
+    await page.click("#connectBtn");
+    await page.waitForFunction(() => /timed out|Tap to reconnect/i.test(document.getElementById("status").textContent || ""), { timeout: 10000 });
+    const info = await page.evaluate(() => ({
+      status: document.getElementById("status").textContent,
+      log: document.getElementById("debugLog").textContent,
+      tapShown: document.getElementById("tapReconnectBtn").classList.contains("show"),
+      connectingBlocked: document.getElementById("connectBtn").disabled,
+      connectCount: window.__harness.state.connectCount
+    }));
+    if (!/timed out/i.test(info.status) && !/timed out/i.test(info.log)) fail("expected timeout messaging: " + info.status + "\n" + info.log);
+    if (!/gatt\.connect\(\) timed out/.test(info.log)) fail("missing timeout log: " + info.log);
+    if (!info.tapShown) fail("Tap to reconnect was not shown: " + JSON.stringify(info));
+    if (info.connectingBlocked) fail("connecting guard stuck after timeout");
+
+    await page.evaluate(() => { window.__harness.state.hangConnect = false; });
+    await page.click("#tapReconnectBtn");
+    await page.waitForFunction(() => /Connected to WowWee-MiP-test/.test(document.getElementById("status").textContent || ""), { timeout: 8000 });
+  });
+
+  await test("App mode write is retried once on failure", "success", async (page) => {
+    await page.evaluate(() => { window.__harness.state.failWriteAppOnce = true; });
+    await page.click("#connectBtn");
+    await page.waitForFunction(() => /retrying once/i.test(document.getElementById("debugLog").textContent || ""), { timeout: 8000 });
+    await page.waitForFunction(() => window.__harness.state.writes.some((w) => w.bytes[0] === 0x76 && w.bytes[1] === 0x01), { timeout: 8000 });
+    const log = await page.evaluate(() => document.getElementById("debugLog").textContent);
+    if (!/retrying once/i.test(log)) fail("expected App mode retry log: " + log);
+    const apps = await page.evaluate(() => window.__harness.state.writes.filter((w) => w.bytes[0] === 0x76 && w.bytes[1] === 0x01).length);
+    if (apps < 1) fail("successful App mode write missing after retry");
+  });
+
   await browser.close();
+
   server.close();
   const failed = results.filter((l) => l.startsWith("FAIL"));
   console.log(results.join("\n"));

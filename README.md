@@ -5,7 +5,16 @@ A single-page controller for Nathan’s WowWee CoderMIP (same BLE protocol as th
 This is an unofficial page. It is not affiliated with WowWee.
 
 Live page: <https://nmus999.github.io/mip-controller/>  
-Current app version: **v4**. Cache-bust: <https://nmus999.github.io/mip-controller/?v=4>
+Current app version: **v5**. Cache-bust: <https://nmus999.github.io/mip-controller/?v=5>
+
+## v5 notes
+
+- Official Set Game Mode is **0x76 plus one byte**: 0x01 App, 0x02 Cage, 0x03 Tracking, 0x04 Dance, 0x05 Default, 0x06 Stack, 0x07 Trick, 0x08 Roam. The page logs the exact bytes it sends. Invalid values are refused.
+- In Dance and other non-App modes the drive loop and status polling stop. The joystick is disabled. Nothing is written in the background.
+- Switching back to App first checks `gatt.connected`. If the link dropped (which can happen during Dance, or when leaving Dance), it reconnects with a 6 s timeout, then sends Stop (`0x77`), stop-sound (`0x06` `0x69`), and App mode (`0x76` `0x01`), retrying the App write once on failure.
+- A fresh Connect still sends App mode. A reconnect after you deliberately chose Dance (etc.) does **not** automatically force App mode; use Set mode.
+- `device.gatt.connect()` on the reuse/auto-retry path has a 6 second timeout. On timeout the page calls `disconnect()`, clears the connecting guard, and shows a large **Tap to reconnect** button that opens the Bluetooth picker (a user gesture is required).
+- Each disconnect log includes the last command sent and the time since connect. Each status reading logs battery voltage (and a note if it is below the official 4.0 V floor).
 
 ## v4 notes
 
